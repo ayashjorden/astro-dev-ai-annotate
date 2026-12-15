@@ -24,15 +24,45 @@ declare global {
   }
 }
 
+const BLOCK_TAGS = new Set([
+  "p",
+  "li",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "blockquote",
+  "pre",
+  "td",
+  "th",
+  "figcaption",
+]);
+
+function nearestBlockElement(el: Element): Element {
+  let cur: Element | null = el;
+  while (cur && cur !== document.body) {
+    if (BLOCK_TAGS.has(cur.tagName.toLowerCase())) return cur;
+    cur = cur.parentElement;
+  }
+  return el;
+}
+
 function buildSelector(el: Element): string {
-  if (el.id) return `#${el.id}`;
+  const target = nearestBlockElement(el);
+  if (target.id) return `#${CSS.escape(target.id)}`;
   const parts: string[] = [];
-  let current: Element | null = el;
+  let current: Element | null = target;
   while (current && current !== document.body) {
     const tag = current.tagName.toLowerCase();
     let part = tag;
     if (current.classList.length > 0) {
-      part += `.${Array.from(current.classList).slice(0, 2).join(".")}`;
+      const safeClasses = Array.from(current.classList)
+        .slice(0, 2)
+        .map((c) => CSS.escape(c))
+        .join(".");
+      part += `.${safeClasses}`;
     }
     if (current.parentElement) {
       const sameTagSiblings = Array.from(current.parentElement.children).filter(
@@ -700,12 +730,16 @@ export default defineToolbarApp({
         timestamp: Date.now(),
       });
 
+      const route = window.location.pathname;
+      const previousReviews = loadEditedReviews(route);
       const batchForReview: EditedReviewItem[] = queue.map((q) => ({
         id: q.id,
         selector: q.selector,
         originalText: q.selectedText ?? q.text,
         comment: q.comment,
       }));
+      // Persist before fetch so Astro HMR / full reload mid-turn preserves the glow
+      saveEditedReviews(route, [...previousReviews, ...batchForReview]);
 
       const res = await fetch(`${cfg.endpointPrefix}/submit`, {
         method: "POST",
@@ -714,17 +748,12 @@ export default defineToolbarApp({
           "x-annotate-token": cfg.csrfToken,
         },
         body: JSON.stringify({
-          route: window.location.pathname,
+          route,
           annotations: queue,
         }),
       });
 
       if (res.ok) {
-        const existing = loadEditedReviews(window.location.pathname);
-        saveEditedReviews(window.location.pathname, [
-          ...existing,
-          ...batchForReview,
-        ]);
         queue.length = 0;
         queuedRanges.clear();
         pendingRange = null;
@@ -732,6 +761,8 @@ export default defineToolbarApp({
         renderQueue();
         refreshEditedGlows();
       } else {
+        saveEditedReviews(route, previousReviews);
+        refreshEditedGlows();
         appendLog({
           stage: "error",
           message: `Submit failed (HTTP ${res.status})`,
