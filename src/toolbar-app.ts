@@ -1,9 +1,21 @@
 import { defineToolbarApp } from "astro/toolbar";
-import type { AnnotationItem, RelayProgressEvent } from "./types.js";
+import type {
+  AnnotationItem,
+  AstroDevAiAnnotateTheme,
+  RelayProgressEvent,
+} from "./types.js";
 
 interface ClientConfig {
   endpointPrefix: string;
   csrfToken: string;
+  theme?: AstroDevAiAnnotateTheme;
+}
+
+interface EditedReviewItem {
+  id: string;
+  selector: string;
+  originalText: string;
+  comment: string;
 }
 
 declare global {
@@ -17,9 +29,19 @@ function buildSelector(el: Element): string {
   const parts: string[] = [];
   let current: Element | null = el;
   while (current && current !== document.body && parts.length < 4) {
-    let part = current.tagName.toLowerCase();
+    const tag = current.tagName.toLowerCase();
+    let part = tag;
     if (current.classList.length > 0) {
       part += `.${Array.from(current.classList).slice(0, 2).join(".")}`;
+    }
+    if (current.parentElement) {
+      const sameTagSiblings = Array.from(current.parentElement.children).filter(
+        (c) => c.tagName === current!.tagName
+      );
+      if (sameTagSiblings.length > 1) {
+        const idx = sameTagSiblings.indexOf(current) + 1;
+        part += `:nth-of-type(${idx})`;
+      }
     }
     parts.unshift(part);
     current = current.parentElement;
@@ -27,12 +49,106 @@ function buildSelector(el: Element): string {
   return parts.join(" > ");
 }
 
-function ensureHighlightStyle(): void {
-  if (document.getElementById("__astro_ai_annotate_hl_style")) return;
-  const style = document.createElement("style");
-  style.id = "__astro_ai_annotate_hl_style";
-  style.textContent = `::highlight(ai-annotate) { background-color: rgba(20, 184, 166, 0.32); color: inherit; }`;
-  document.head.appendChild(style);
+function parseRgb(color: string): [number, number, number] | null {
+  const probe = document.createElement("span");
+  probe.style.color = color;
+  probe.style.display = "none";
+  document.body.appendChild(probe);
+  const resolved = getComputedStyle(probe).color;
+  probe.remove();
+  const match = resolved.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) / 2;
+  if (max === min) return [0, 0, Math.round(l * 100)];
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h = 0;
+  if (max === rn) h = (gn - bn) / d + (gn < bn ? 6 : 0);
+  else if (max === gn) h = (bn - rn) / d + 2;
+  else h = (rn - gn) / d + 4;
+  return [Math.round(h * 60), Math.round(s * 100), Math.round(l * 100)];
+}
+
+function detectThemeColors(override?: AstroDevAiAnnotateTheme): {
+  accent: string;
+  complement: string;
+  glowRgba: string;
+  complementRgba: string;
+} {
+  const rootStyle = getComputedStyle(document.documentElement);
+  const bodyStyle = getComputedStyle(document.body);
+  const candidateProps = [
+    "--accent",
+    "--color-accent",
+    "--primary",
+    "--color-primary",
+    "--sl-color-accent",
+  ];
+  let detectedAccent = "";
+  for (const prop of candidateProps) {
+    const val =
+      rootStyle.getPropertyValue(prop).trim() ||
+      bodyStyle.getPropertyValue(prop).trim();
+    if (val) {
+      detectedAccent = val;
+      break;
+    }
+  }
+  if (!detectedAccent) {
+    const link = document.querySelector("article a, main a, a");
+    if (link) detectedAccent = getComputedStyle(link).color;
+  }
+
+  const accent = override?.accent ?? (detectedAccent || "#eab308");
+  const rgb = parseRgb(accent) ?? [234, 179, 8];
+  const [h, s, l] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
+  const compHue = (h + 180) % 360;
+  const compSat = Math.max(55, Math.min(85, s || 70));
+  const compLight = Math.max(50, Math.min(72, l || 62));
+  const complement =
+    override?.complement ?? `hsl(${compHue} ${compSat}% ${compLight}%)`;
+
+  const compRgb = parseRgb(complement) ?? [168, 85, 247];
+
+  return {
+    accent,
+    complement,
+    glowRgba: `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0.32)`,
+    complementRgba: `rgba(${compRgb[0]}, ${compRgb[1]}, ${compRgb[2]}, 0.22)`,
+  };
+}
+
+function ensurePageStyles(colors: {
+  accent: string;
+  complement: string;
+  glowRgba: string;
+}): void {
+  let style = document.getElementById(
+    "__astro_ai_annotate_hl_style"
+  ) as HTMLStyleElement | null;
+  if (!style) {
+    style = document.createElement("style");
+    style.id = "__astro_ai_annotate_hl_style";
+    document.head.appendChild(style);
+  }
+  style.textContent = `
+    ::highlight(ai-annotate) { background-color: ${colors.glowRgba}; color: inherit; }
+    [data-ai-annotate-edited] {
+      border-radius: 4px;
+      box-shadow: 0 0 0 2px ${colors.accent}, 0 0 14px ${colors.glowRgba};
+      background-color: ${colors.glowRgba};
+      transition: box-shadow 0.25s ease, background-color 0.25s ease;
+    }
+  `;
 }
 
 function syncCssHighlights(ranges: Range[]): void {
@@ -53,6 +169,33 @@ function syncCssHighlights(ranges: Range[]): void {
   );
 }
 
+function storageKey(route: string): string {
+  return `astro-dev-ai-annotate:edited:${route}`;
+}
+
+function loadEditedReviews(route: string): EditedReviewItem[] {
+  try {
+    const raw = sessionStorage.getItem(storageKey(route));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as EditedReviewItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveEditedReviews(route: string, items: EditedReviewItem[]): void {
+  try {
+    if (items.length === 0) {
+      sessionStorage.removeItem(storageKey(route));
+    } else {
+      sessionStorage.setItem(storageKey(route), JSON.stringify(items));
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
+
 export default defineToolbarApp({
   init(canvas, app) {
     const cfg: ClientConfig = window.__ASTRO_DEV_AI_ANNOTATE__ ?? {
@@ -60,15 +203,17 @@ export default defineToolbarApp({
       csrfToken: "",
     };
 
-    ensureHighlightStyle();
+    const colors = detectThemeColors(cfg.theme);
+    ensurePageStyles(colors);
 
     const win = document.createElement("astro-dev-toolbar-window");
     const style = document.createElement("style");
     style.textContent = `
       .wrap { display: flex; flex-direction: column; gap: 10px; font-family: ui-sans-serif, system-ui, sans-serif; font-size: 13px; color: #e5e7eb; }
-      .row { display: flex; gap: 8px; align-items: center; }
+      .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
       button { cursor: pointer; border: 1px solid #4b5563; background: #1f2937; color: #f9fafb; border-radius: 6px; padding: 6px 10px; font-size: 12px; }
-      button.primary { background: #0f766e; border-color: #14b8a6; }
+      button.primary { background: #0f766e; border-color: ${colors.accent}; }
+      button.done { border-color: ${colors.complement}; }
       button:disabled { opacity: 0.5; cursor: not-allowed; }
       textarea { width: 100%; min-height: 54px; background: #111827; color: #f9fafb; border: 1px solid #374151; border-radius: 6px; padding: 6px 8px; font: inherit; box-sizing: border-box; }
       .list { display: flex; flex-direction: column; gap: 6px; max-height: 150px; overflow: auto; }
@@ -88,7 +233,11 @@ export default defineToolbarApp({
     sendBtn.className = "primary";
     sendBtn.textContent = "Send to AI (0)";
     sendBtn.disabled = true;
-    controls.append(pickBtn, sendBtn);
+    const doneReviewBtn = document.createElement("button");
+    doneReviewBtn.className = "done";
+    doneReviewBtn.textContent = "Done Reviewing";
+    doneReviewBtn.hidden = true;
+    controls.append(pickBtn, sendBtn, doneReviewBtn);
 
     const draftMeta = document.createElement("div");
     draftMeta.className = "meta";
@@ -146,9 +295,27 @@ export default defineToolbarApp({
     pill.type = "button";
     pill.textContent = "✦ Annotate";
     pill.hidden = true;
-    pill.style.cssText =
-      "position:fixed;z-index:2147483646;padding:5px 11px;border-radius:999px;border:1px solid #14b8a6;background:#0f172a;color:#f8fafc;font:600 12px/1.2 ui-sans-serif,system-ui,sans-serif;box-shadow:0 6px 18px rgba(0,0,0,0.35);cursor:pointer;";
+    pill.style.cssText = `position:fixed;z-index:2147483646;padding:5px 11px;border-radius:999px;border:1px solid ${colors.accent};background:#0f172a;color:#f8fafc;font:600 12px/1.2 ui-sans-serif,system-ui,sans-serif;box-shadow:0 6px 18px rgba(0,0,0,0.35);cursor:pointer;`;
     document.body.appendChild(pill);
+
+    // Diagonal hover card showing Original text in complementary color
+    const diffCard = document.createElement("div");
+    diffCard.id = "__astro_ai_annotate_diff_card";
+    diffCard.hidden = true;
+    diffCard.style.cssText = `position:fixed;z-index:2147483646;max-width:340px;padding:10px 12px;border-radius:8px;border:1px solid ${colors.complement};background:#0f172a;color:#f8fafc;font:12px/1.45 ui-sans-serif,system-ui,sans-serif;box-shadow:0 10px 26px rgba(0,0,0,0.45);`;
+    const diffBadge = document.createElement("div");
+    diffBadge.style.cssText = `font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:${colors.complement};margin-bottom:4px;`;
+    diffBadge.textContent = "Original before AI edit";
+    const diffOriginal = document.createElement("div");
+    diffOriginal.style.cssText = `padding:6px 8px;border-radius:5px;background:${colors.complementRgba};border-left:3px solid ${colors.complement};margin-bottom:6px;white-space:pre-wrap;`;
+    const diffNote = document.createElement("div");
+    diffNote.style.cssText = "font-size:11px;color:#cbd5e1;margin-bottom:8px;";
+    const diffDismiss = document.createElement("button");
+    diffDismiss.type = "button";
+    diffDismiss.textContent = "✓ Dismiss glow";
+    diffDismiss.style.cssText = `padding:3px 8px;font-size:11px;border-radius:5px;border:1px solid ${colors.complement};background:#1e293b;color:#f8fafc;cursor:pointer;`;
+    diffCard.append(diffBadge, diffOriginal, diffNote, diffDismiss);
+    document.body.appendChild(diffCard);
 
     const queue: AnnotationItem[] = [];
     const queuedRanges = new Map<string, Range>();
@@ -158,6 +325,89 @@ export default defineToolbarApp({
     let selectedEl: Element | null = null;
     let selectedText: string | undefined;
     let pendingRange: Range | null = null;
+    let activeDiffId: string | null = null;
+    let hideDiffTimer: number | null = null;
+
+    function refreshEditedGlows() {
+      for (const el of document.querySelectorAll("[data-ai-annotate-edited]")) {
+        el.removeAttribute("data-ai-annotate-edited");
+      }
+      const items = loadEditedReviews(window.location.pathname);
+      doneReviewBtn.hidden = items.length === 0;
+      doneReviewBtn.textContent = `Done Reviewing (${items.length})`;
+
+      for (const item of items) {
+        const target = document.querySelector(item.selector);
+        if (target) {
+          target.setAttribute("data-ai-annotate-edited", item.id);
+        }
+      }
+    }
+
+    refreshEditedGlows();
+
+    doneReviewBtn.addEventListener("click", () => {
+      saveEditedReviews(window.location.pathname, []);
+      diffCard.hidden = true;
+      refreshEditedGlows();
+    });
+
+    diffDismiss.addEventListener("click", () => {
+      if (!activeDiffId) return;
+      const remaining = loadEditedReviews(window.location.pathname).filter(
+        (i) => i.id !== activeDiffId
+      );
+      saveEditedReviews(window.location.pathname, remaining);
+      diffCard.hidden = true;
+      activeDiffId = null;
+      refreshEditedGlows();
+    });
+
+    diffCard.addEventListener("mouseenter", () => {
+      if (hideDiffTimer !== null) {
+        window.clearTimeout(hideDiffTimer);
+        hideDiffTimer = null;
+      }
+    });
+    diffCard.addEventListener("mouseleave", () => {
+      diffCard.hidden = true;
+    });
+
+    document.addEventListener("mouseover", (e) => {
+      const target = e.target as Element | null;
+      const editedEl = target?.closest("[data-ai-annotate-edited]");
+      if (!editedEl) return;
+      const editId = editedEl.getAttribute("data-ai-annotate-edited");
+      const item = loadEditedReviews(window.location.pathname).find(
+        (i) => i.id === editId
+      );
+      if (!item) return;
+
+      if (hideDiffTimer !== null) {
+        window.clearTimeout(hideDiffTimer);
+        hideDiffTimer = null;
+      }
+
+      activeDiffId = item.id;
+      diffOriginal.textContent = item.originalText;
+      diffNote.textContent = `Prompt: ${item.comment}`;
+
+      const rect = editedEl.getBoundingClientRect();
+      // Position diagonally off the top-right corner (or bottom-right if near top)
+      const top = rect.top > 130 ? rect.top - 110 : rect.bottom + 12;
+      const left = Math.min(rect.right - 20, window.innerWidth - 360);
+      diffCard.style.top = `${Math.max(8, top)}px`;
+      diffCard.style.left = `${Math.max(8, left)}px`;
+      diffCard.hidden = false;
+    });
+
+    document.addEventListener("mouseout", (e) => {
+      const target = e.target as Element | null;
+      if (!target?.closest("[data-ai-annotate-edited]")) return;
+      hideDiffTimer = window.setTimeout(() => {
+        diffCard.hidden = true;
+      }, 220);
+    });
 
     function refreshHighlights() {
       const ranges = Array.from(queuedRanges.values());
@@ -219,6 +469,9 @@ export default defineToolbarApp({
       try {
         const parsed = JSON.parse(e.data) as RelayProgressEvent;
         appendLog(parsed);
+        if (parsed.stage === "done") {
+          refreshEditedGlows();
+        }
       } catch {
         // Ignore keepalive or malformed event
       }
@@ -248,7 +501,12 @@ export default defineToolbarApp({
 
     document.addEventListener("mouseup", (e) => {
       const target = e.target as Element | null;
-      if (!target || target === pill || target.closest("astro-dev-toolbar")) {
+      if (
+        !target ||
+        target === pill ||
+        diffCard.contains(target) ||
+        target.closest("astro-dev-toolbar")
+      ) {
         return;
       }
       if (picking) return;
@@ -287,7 +545,6 @@ export default defineToolbarApp({
     });
 
     pill.addEventListener("mousedown", (e) => {
-      // Prevent clearing window selection before click fires
       e.preventDefault();
     });
 
@@ -304,13 +561,18 @@ export default defineToolbarApp({
       (e) => {
         if (!picking) return;
         const target = e.target as HTMLElement | null;
-        if (!target || target === pill || target.closest("astro-dev-toolbar")) {
+        if (
+          !target ||
+          target === pill ||
+          diffCard.contains(target) ||
+          target.closest("astro-dev-toolbar")
+        ) {
           return;
         }
         clearHoverOutline();
         hoveredEl = target;
         hoveredPrevOutline = target.style.outline;
-        target.style.outline = "2px dashed #14b8a6";
+        target.style.outline = `2px dashed ${colors.accent}`;
       },
       true
     );
@@ -392,6 +654,13 @@ export default defineToolbarApp({
         timestamp: Date.now(),
       });
 
+      const batchForReview: EditedReviewItem[] = queue.map((q) => ({
+        id: q.id,
+        selector: q.selector,
+        originalText: q.selectedText ?? q.text,
+        comment: q.comment,
+      }));
+
       const res = await fetch(`${cfg.endpointPrefix}/submit`, {
         method: "POST",
         headers: {
@@ -405,11 +674,17 @@ export default defineToolbarApp({
       });
 
       if (res.ok) {
+        const existing = loadEditedReviews(window.location.pathname);
+        saveEditedReviews(window.location.pathname, [
+          ...existing,
+          ...batchForReview,
+        ]);
         queue.length = 0;
         queuedRanges.clear();
         pendingRange = null;
         refreshHighlights();
         renderQueue();
+        refreshEditedGlows();
       } else {
         appendLog({
           stage: "error",

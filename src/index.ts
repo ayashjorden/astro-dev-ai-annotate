@@ -9,6 +9,7 @@ export type {
   AnnotationBatch,
   AnnotationItem,
   AstroDevAiAnnotateOptions,
+  AstroDevAiAnnotateTheme,
   RelayAdapter,
   RelayProgressEvent,
   RelayResult,
@@ -53,6 +54,7 @@ export default function astroDevAiAnnotate(
           `window.__ASTRO_DEV_AI_ANNOTATE__ = ${JSON.stringify({
             endpointPrefix,
             csrfToken,
+            theme: options.theme,
           })};`
         );
 

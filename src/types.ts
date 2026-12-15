@@ -40,6 +40,13 @@ export interface RelayAdapter {
   ): Promise<RelayResult>;
 }
 
+export interface AstroDevAiAnnotateTheme {
+  /** Primary accent color (auto-detected from parent Astro stylesheet if omitted). */
+  accent?: string;
+  /** Complementary color for original-text badge (auto-derived via +180deg hue if omitted). */
+  complement?: string;
+}
+
 export interface AstroDevAiAnnotateOptions {
   /**
    * Pluggable backend relay that receives annotation batches and streams progress.
@@ -51,4 +58,8 @@ export interface AstroDevAiAnnotateOptions {
    * Defaults to "/__astro_ai_annotate".
    */
   endpointPrefix?: string;
+  /**
+   * Optional theme overrides; defaults to auto-detecting the parent Astro project's colors.
+   */
+  theme?: AstroDevAiAnnotateTheme;
 }
