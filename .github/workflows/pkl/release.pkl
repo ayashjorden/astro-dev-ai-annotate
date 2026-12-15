@@ -49,8 +49,7 @@ jobs {
       }
       new Step {
         name = "Stage npm release"
-        run =
-          "mise exec -- sh -c \"npm install -g npm@latest && npm stage publish --provenance --access public\""
+        run = "mise exec -- npm stage publish --provenance --access public"
       }
       new Step {
         name = "Create GitHub Release"

@@ -6,7 +6,9 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import astroDevAiAnnotate, {
   buildCommandInvocation,
+  commandRelay,
   mockRelay,
+  openAiRelay,
 } from "./index.js";
 import {
   createDevAnnotateMiddleware,
@@ -266,5 +268,394 @@ describe("astroDevAiAnnotate", () => {
     expect(await fs.readFile(postPath, "utf-8")).toBe("Original content\n");
 
     await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+});
+
+describe("openAiRelay", () => {
+  it("applies targeted edits inside allowedPaths and streams progress events", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "annotate-openai-"));
+    const contentDir = path.join(tmpDir, "src", "content");
+    await fs.mkdir(contentDir, { recursive: true });
+    const postPath = path.join(contentDir, "hello.md");
+    await fs.writeFile(
+      postPath,
+      "---\ntitle: Hello\n---\n\nOriginal paragraph.\n",
+      "utf-8"
+    );
+
+    const fetchMock = vi.fn<typeof fetch>(async () => {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: "Tightened intro copy",
+                  edits: [
+                    {
+                      file: "src/content/hello.md",
+                      target: "Original paragraph.",
+                      replacement: "Updated concise paragraph.",
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    const getToken = vi.fn(async () => "oauth-token-123");
+    const relay = openAiRelay({
+      baseUrl: "https://llm.example.test/v1/",
+      model: "gpt-4o-mini",
+      getToken,
+      timeoutMs: 5000,
+      fetchImpl: fetchMock,
+    });
+
+    const events: string[] = [];
+    const result = await relay.run(
+      {
+        projectRoot: tmpDir,
+        route: "/hello/",
+        annotations: [
+          {
+            id: "a1",
+            selector: "p",
+            tagName: "p",
+            text: "Original paragraph.",
+            context: "Original paragraph.",
+            route: "/hello/",
+            comment: "Make it concise",
+            createdAt: "2026-12-15T00:00:00Z",
+          },
+        ],
+      },
+      (ev) => events.push(ev.stage)
+    );
+
+    expect(getToken).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://llm.example.test/v1/chat/completions",
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({
+          Authorization: "Bearer oauth-token-123",
+        }),
+      })
+    );
+    expect(result).toEqual({
+      ok: true,
+      summary: "Tightened intro copy",
+      editedFiles: ["src/content/hello.md"],
+    });
+    expect(events).toEqual([
+      "thinking",
+      "reading",
+      "editing",
+      "editing",
+      "done",
+    ]);
+    expect(await fs.readFile(postPath, "utf-8")).toBe(
+      "---\ntitle: Hello\n---\n\nUpdated concise paragraph.\n"
+    );
+
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("rejects edits outside allowedPaths (path-sandbox rejection)", async () => {
+    const tmpDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "annotate-openai-sandbox-")
+    );
+    const contentDir = path.join(tmpDir, "src", "content");
+    const pagesDir = path.join(tmpDir, "src", "pages");
+    await fs.mkdir(contentDir, { recursive: true });
+    await fs.mkdir(pagesDir, { recursive: true });
+    await fs.writeFile(path.join(contentDir, "post.md"), "Content\n", "utf-8");
+    const pagePath = path.join(pagesDir, "index.astro");
+    await fs.writeFile(pagePath, "<h1>Home</h1>\n", "utf-8");
+
+    const makeRelayWithEdit = (file: string) =>
+      openAiRelay({
+        model: "gpt-4o-mini",
+        apiKey: "test-key",
+        fetchImpl: vi.fn<typeof fetch>(async () => {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      summary: "Escape attempt",
+                      edits: [
+                        {
+                          file,
+                          target: "Home",
+                          replacement: "Pwned",
+                        },
+                      ],
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }),
+      });
+
+    const batch = {
+      projectRoot: tmpDir,
+      route: "/",
+      annotations: [
+        {
+          id: "a1",
+          selector: "h1",
+          tagName: "h1",
+          text: "Home",
+          context: "Home",
+          route: "/",
+          comment: "Change heading",
+          createdAt: "2026-12-15T00:00:00Z",
+        },
+      ],
+    };
+
+    const outsideAllowedRes = await makeRelayWithEdit(
+      "src/pages/index.astro"
+    ).run(batch, vi.fn());
+    expect(outsideAllowedRes.ok).toBe(false);
+    expect(outsideAllowedRes.error).toContain("outside allowedPaths");
+    expect(await fs.readFile(pagePath, "utf-8")).toBe("<h1>Home</h1>\n");
+
+    const traversalRes = await makeRelayWithEdit("../../etc/passwd").run(
+      batch,
+      vi.fn()
+    );
+    expect(traversalRes.ok).toBe(false);
+    expect(traversalRes.error).toContain("outside allowedPaths");
+
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("fails cleanly when target text is missing in the file", async () => {
+    const tmpDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "annotate-openai-missing-")
+    );
+    const contentDir = path.join(tmpDir, "src", "content");
+    await fs.mkdir(contentDir, { recursive: true });
+    const postPath = path.join(contentDir, "post.md");
+    await fs.writeFile(postPath, "Actual file text\n", "utf-8");
+
+    const relay = openAiRelay({
+      model: "gpt-4o-mini",
+      apiKey: "test-key",
+      fetchImpl: vi.fn<typeof fetch>(async () => {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: "Missing target",
+                    edits: [
+                      {
+                        file: "src/content/post.md",
+                        target: "Nonexistent substring",
+                        replacement: "New text",
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }),
+    });
+
+    const events: string[] = [];
+    const res = await relay.run(
+      {
+        projectRoot: tmpDir,
+        route: "/post/",
+        annotations: [
+          {
+            id: "a1",
+            selector: "p",
+            tagName: "p",
+            text: "Actual file text",
+            context: "Actual file text",
+            route: "/post/",
+            comment: "Edit",
+            createdAt: "2026-12-15T00:00:00Z",
+          },
+        ],
+      },
+      (ev) => events.push(ev.stage)
+    );
+
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain("Target text not found");
+    expect(events).toContain("error");
+    expect(await fs.readFile(postPath, "utf-8")).toBe("Actual file text\n");
+
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+});
+
+describe("security hardening", () => {
+  it("redacts github_pat_, AKIA, npm_, xox*, and URL credentials", () => {
+    const raw = [
+      "gh=github_pat_11ABCDEF0123456789_xyz",
+      "aws=AKIAIOSFODNN7EXAMPLE",
+      "npm=npm_AbCdEf1234567890",
+      "slack=xoxb-1234567890-abcdef",
+      "url=https://alice:s3cr3tPass@registry.example.com/pkg",
+    ].join(" ");
+
+    const safe = redactSensitive(raw);
+    expect(safe).not.toContain("github_pat_11ABCDEF0123456789_xyz");
+    expect(safe).not.toContain("AKIAIOSFODNN7EXAMPLE");
+    expect(safe).not.toContain("npm_AbCdEf1234567890");
+    expect(safe).not.toContain("xoxb-1234567890-abcdef");
+    expect(safe).not.toContain("alice:s3cr3tPass");
+    expect(safe).toContain("https://[REDACTED]@registry.example.com/pkg");
+  });
+
+  it("redacts summary and error in POST /submit JSON responses", async () => {
+    const mw = createDevAnnotateMiddleware({
+      projectRoot: "/Users/alice/secret-site",
+      csrfToken: "tok",
+      endpointPrefix: "/__astro_ai_annotate",
+      relay: {
+        name: "leaky-relay",
+        async run() {
+          return {
+            ok: false,
+            summary:
+              "Failed at /Users/alice/secret-site/src/a.ts with npm_SecretToken123",
+            error: "AKIAIOSFODNN7EXAMPLE leaked",
+          };
+        },
+      },
+    });
+
+    const submit = makeMockReqRes({
+      method: "POST",
+      url: "/__astro_ai_annotate/submit",
+      headers: { "x-annotate-token": "tok" },
+      body: { route: "/", annotations: [] },
+    });
+    await mw(submit.req, submit.res, vi.fn());
+    expect(submit.getStatus()).toBe(500);
+    const json = JSON.parse(submit.getBody()) as {
+      summary: string;
+      error: string;
+    };
+    expect(json.summary).not.toContain("/Users/alice/secret-site");
+    expect(json.summary).not.toContain("npm_SecretToken123");
+    expect(json.summary).toContain("./src/a.ts");
+    expect(json.summary).toContain("[REDACTED]");
+    expect(json.error).toBe("[REDACTED] leaked");
+  });
+
+  it("escapes '<' as \\u003c in head-inline script injection", () => {
+    const integration = astroDevAiAnnotate({
+      endpointPrefix: "/__annotate</script><script>alert(1)</script>",
+    });
+    const injectScript = vi.fn();
+    integration.hooks["astro:config:setup"]!({
+      command: "dev",
+      config: { root: new URL("file:///tmp/site/") } as never,
+      addDevToolbarApp: vi.fn(),
+      injectScript,
+    } as never);
+
+    expect(injectScript).toHaveBeenCalledTimes(1);
+    const [, scriptBody] = injectScript.mock.calls[0] as [string, string];
+    expect(scriptBody).not.toContain("</script>");
+    expect(scriptBody).toContain("\\u003c/script>");
+  });
+
+  it("requires x-annotate-token header on /status, /submit, /revert and allows ?token= only on /events", async () => {
+    const mw = createDevAnnotateMiddleware({
+      projectRoot: "/tmp/site",
+      relay: mockRelay({ delayMs: 0 }),
+      csrfToken: "secret-tok",
+      endpointPrefix: "/__astro_ai_annotate",
+    });
+
+    for (const [method, url] of [
+      ["GET", "/__astro_ai_annotate/status?token=secret-tok"],
+      ["POST", "/__astro_ai_annotate/submit?token=secret-tok"],
+      ["POST", "/__astro_ai_annotate/revert?token=secret-tok"],
+    ] as const) {
+      const res = makeMockReqRes({ method, url, body: {} });
+      await mw(res.req, res.res, vi.fn());
+      expect(res.getStatus()).toBe(403);
+    }
+
+    const statusOk = makeMockReqRes({
+      method: "GET",
+      url: "/__astro_ai_annotate/status",
+      headers: { "x-annotate-token": "secret-tok" },
+    });
+    await mw(statusOk.req, statusOk.res, vi.fn());
+    expect(statusOk.getStatus()).toBe(200);
+
+    const eventsOk = makeMockReqRes({
+      method: "GET",
+      url: "/__astro_ai_annotate/events?token=secret-tok",
+    });
+    await mw(eventsOk.req, eventsOk.res, vi.fn());
+    expect(eventsOk.getStatus()).toBe(200);
+    eventsOk.req.emit("close");
+  });
+
+  it("rejects POST /submit payloads larger than 1 MiB with 413", async () => {
+    const mw = createDevAnnotateMiddleware({
+      projectRoot: "/tmp/site",
+      relay: mockRelay({ delayMs: 0 }),
+      csrfToken: "tok",
+      endpointPrefix: "/__astro_ai_annotate",
+    });
+
+    const largeBody = "x".repeat(1024 * 1024 + 64);
+    const res = makeMockReqRes({
+      method: "POST",
+      url: "/__astro_ai_annotate/submit",
+      headers: { "x-annotate-token": "tok" },
+      body: largeBody,
+    });
+    await mw(res.req, res.res, vi.fn());
+    expect(res.getStatus()).toBe(413);
+    expect(JSON.parse(res.getBody())).toMatchObject({
+      ok: false,
+      error: "Request body exceeds 1 MiB limit",
+    });
+  });
+
+  it("caps commandRelay stderr buffer on large output", async () => {
+    const relay = commandRelay({
+      command: process.execPath,
+      promptMode: "none",
+      args: [
+        "-e",
+        "process.stdout.write('x'.repeat(1200000)); process.stderr.write('e'.repeat(100000)); process.exit(1);",
+      ],
+    });
+
+    const result = await relay.run(
+      { projectRoot: process.cwd(), route: "/", annotations: [] },
+      () => {}
+    );
+    expect(result.ok).toBe(false);
+    expect(result.error).toBeDefined();
+    expect(result.error!.length).toBeLessThan(70_000);
   });
 });

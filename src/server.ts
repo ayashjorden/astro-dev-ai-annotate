@@ -47,10 +47,24 @@ export interface DevMiddlewareOptions {
   endpointPrefix: string;
 }
 
+const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MiB
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super("Request body exceeds 1 MiB limit");
+  }
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.length;
+    if (totalBytes > MAX_JSON_BODY_BYTES) {
+      throw new PayloadTooLargeError();
+    }
+    chunks.push(buf);
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf-8"));
 }
@@ -60,6 +74,11 @@ const SECRET_PATTERNS: RegExp[] = [
   /\bBearer\s+[A-Za-z0-9._-]{12,}/gi,
   /\bsk-[A-Za-z0-9_-]{16,}/g,
   /\bgh[po]_[A-Za-z0-9]{20,}/g,
+  /\bgithub_pat_[A-Za-z0-9_]+/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bnpm_[A-Za-z0-9]+/g,
+  /\bxox[baprs]-[A-Za-z0-9-]+/g,
+  /(?<=:\/\/)[^:/@\s]+:[^/@\s]+(?=@)/g,
   /\bAIza[0-9A-Za-z_-]{20,}/g,
 ];
 
@@ -181,8 +200,14 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
     const parsedUrl = new URL(url, "http://localhost");
     const tokenFromHeader = req.headers["x-annotate-token"];
     const tokenFromQuery = parsedUrl.searchParams.get("token");
+    const isEventsEndpoint =
+      req.method === "GET" && parsedUrl.pathname === `${endpointPrefix}/events`;
     const providedToken =
-      typeof tokenFromHeader === "string" ? tokenFromHeader : tokenFromQuery;
+      typeof tokenFromHeader === "string"
+        ? tokenFromHeader
+        : isEventsEndpoint
+          ? tokenFromQuery
+          : null;
 
     if (providedToken !== csrfToken) {
       res.statusCode = 403;
@@ -255,18 +280,28 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
           });
         }
 
-        res.statusCode = result.ok ? 200 : 500;
+        const redactedResult = {
+          ...result,
+          summary: redactSensitive(result.summary, projectRoot),
+          ...(result.error !== undefined
+            ? { error: redactSensitive(result.error, projectRoot) }
+            : {}),
+        };
+
+        res.statusCode = redactedResult.ok ? 200 : 500;
         res.setHeader("Content-Type", "application/json");
         res.end(
           JSON.stringify({
-            ...result,
+            ...redactedResult,
             canRevert: revertStack.length > 0,
             revertableIds: getRevertableIds(),
           })
         );
       } catch (err) {
-        const message = err instanceof Error ? err.message : "Invalid request";
-        res.statusCode = 400;
+        const rawMessage =
+          err instanceof Error ? err.message : "Invalid request";
+        const message = redactSensitive(rawMessage, projectRoot);
+        res.statusCode = err instanceof PayloadTooLargeError ? 413 : 400;
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ ok: false, error: message }));
       }

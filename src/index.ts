@@ -20,10 +20,12 @@ export {
   commandRelay,
   defaultFormatPrompt,
   mockRelay,
+  openAiRelay,
   webhookRelay,
   type CommandPreset,
   type CommandRelayOptions,
   type MockRelayOptions,
+  type OpenAiRelayOptions,
   type WebhookRelayOptions,
 } from "./relays.js";
 
@@ -49,13 +51,15 @@ export default function astroDevAiAnnotate(
 
         projectRoot = fileURLToPath(config.root);
 
+        const inlineConfig = JSON.stringify({
+          endpointPrefix,
+          csrfToken,
+          theme: options.theme,
+        }).replace(/</g, "\\u003c");
+
         injectScript(
           "head-inline",
-          `window.__ASTRO_DEV_AI_ANNOTATE__ = ${JSON.stringify({
-            endpointPrefix,
-            csrfToken,
-            theme: options.theme,
-          })};`
+          `window.__ASTRO_DEV_AI_ANNOTATE__ = ${inlineConfig};`
         );
 
         addDevToolbarApp({
