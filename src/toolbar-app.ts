@@ -253,7 +253,15 @@ export default defineToolbarApp({
       .queue-wrap { display: flex; flex-direction: column; gap: 4px; }
       .queue-toggle { justify-content: space-between; width: 100%; background: #111827; border-color: #374151; padding: 4px 8px; font-size: 11px; color: #cbd5e1; }
       .list { display: flex; flex-direction: column; gap: 6px; max-height: 150px; overflow: auto; }
-      .item { background: #111827; border: 1px solid #374151; border-radius: 6px; padding: 6px 8px; display: flex; justify-content: space-between; gap: 8px; }
+      .item { background: #111827; border: 1px solid #374151; border-radius: 6px; padding: 6px 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+      .item-main { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+      .item-status { display: inline-flex; flex-shrink: 0; }
+      .item-status svg { width: 14px; height: 14px; }
+      .item-status.queued { color: #9ca3af; }
+      .item-status.in-progress { color: ${colors.accent}; animation: astro-annotate-spin 1s linear infinite; }
+      .item-status.done { color: #10b981; }
+      .item-status.error { color: ${colors.complement}; }
+      @keyframes astro-annotate-spin { to { transform: rotate(360deg); } }
       .meta { font-size: 11px; color: #9ca3af; }
       .log-wrap { display: flex; flex-direction: column; gap: 4px; }
       .log-toggle { justify-content: flex-start; width: 100%; background: transparent; border-color: #1f2937; padding: 4px 8px; font-size: 11px; color: #9ca3af; }
@@ -426,7 +434,12 @@ export default defineToolbarApp({
     diffCard.append(diffBadge, diffOriginal, diffNote, diffDismiss);
     document.body.appendChild(diffCard);
 
-    const queue: AnnotationItem[] = [];
+    type QueueItemStatus = "queued" | "in-progress" | "done" | "error";
+    interface QueuedAnnotation extends AnnotationItem {
+      status: QueueItemStatus;
+    }
+
+    const queue: QueuedAnnotation[] = [];
     const queuedRanges = new Map<string, Range>();
     let picking = false;
     let hoveredEl: HTMLElement | null = null;
@@ -545,9 +558,23 @@ export default defineToolbarApp({
       }
     }
 
+    function statusIconSvg(status: QueueItemStatus): string {
+      if (status === "in-progress") {
+        return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>`;
+      }
+      if (status === "done") {
+        return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg>`;
+      }
+      if (status === "error") {
+        return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></svg>`;
+      }
+      return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>`;
+    }
+
     function renderQueue() {
-      sendLabel.textContent = `Send to AI (${queue.length})`;
-      sendBtn.disabled = queue.length === 0;
+      const pendingCount = queue.filter((q) => q.status === "queued").length;
+      sendLabel.textContent = `Send to AI (${pendingCount})`;
+      sendBtn.disabled = pendingCount === 0;
       queueWrap.hidden = queue.length === 0;
       queueToggleLabel.textContent = `Annotation Queue (${queue.length})`;
       listEl.hidden = !queueExpanded;
@@ -556,6 +583,12 @@ export default defineToolbarApp({
       for (const item of queue) {
         const row = document.createElement("div");
         row.className = "item";
+        const main = document.createElement("div");
+        main.className = "item-main";
+        const statusEl = document.createElement("span");
+        statusEl.className = `item-status ${item.status}`;
+        statusEl.title = item.status;
+        statusEl.innerHTML = statusIconSvg(item.status);
         const body = document.createElement("div");
         const title = document.createElement("div");
         title.textContent = item.comment;
@@ -566,6 +599,7 @@ export default defineToolbarApp({
           : item.text.slice(0, 60);
         meta.textContent = `${item.tagName}: ${snippet}`;
         body.append(title, meta);
+        main.append(statusEl, body);
 
         const removeBtn = document.createElement("button");
         removeBtn.textContent = "×";
@@ -576,7 +610,7 @@ export default defineToolbarApp({
           refreshHighlights();
           renderQueue();
         });
-        row.append(body, removeBtn);
+        row.append(main, removeBtn);
         listEl.append(row);
       }
     }
@@ -631,8 +665,17 @@ export default defineToolbarApp({
         const parsed = JSON.parse(e.data) as RelayProgressEvent;
         appendLog(parsed);
         if (parsed.stage === "done") {
+          for (const item of queue) {
+            if (item.status === "in-progress") item.status = "done";
+          }
+          renderQueue();
           refreshEditedGlows();
           void syncServerStatus();
+        } else if (parsed.stage === "error") {
+          for (const item of queue) {
+            if (item.status === "in-progress") item.status = "error";
+          }
+          renderQueue();
         }
       } catch {
         // Ignore keepalive or malformed event
@@ -778,6 +821,10 @@ export default defineToolbarApp({
       if (!selectedEl || !commentInput.value.trim()) return;
       const id = crypto.randomUUID();
       const fullText = (selectedEl.textContent ?? "").trim();
+      // Drop completed items from previous runs when queueing fresh edits
+      for (let i = queue.length - 1; i >= 0; i--) {
+        if (queue[i].status === "done") queue.splice(i, 1);
+      }
       queue.push({
         id,
         selector: buildSelector(selectedEl),
@@ -790,6 +837,7 @@ export default defineToolbarApp({
         route: window.location.pathname,
         comment: commentInput.value.trim(),
         createdAt: new Date().toISOString(),
+        status: "queued",
       });
       if (pendingRange) {
         queuedRanges.set(id, pendingRange);
@@ -831,8 +879,13 @@ export default defineToolbarApp({
     });
 
     sendBtn.addEventListener("click", async () => {
-      if (queue.length === 0) return;
+      const pendingItems = queue.filter((q) => q.status === "queued");
+      if (pendingItems.length === 0) return;
       sendBtn.disabled = true;
+      for (const item of pendingItems) {
+        item.status = "in-progress";
+      }
+      renderQueue();
       logEl.replaceChildren();
       appendLog({
         stage: "thinking",
@@ -842,7 +895,7 @@ export default defineToolbarApp({
 
       const route = window.location.pathname;
       const previousReviews = loadEditedReviews(route);
-      const batchForReview: EditedReviewItem[] = queue.map((q) => ({
+      const batchForReview: EditedReviewItem[] = pendingItems.map((q) => ({
         id: q.id,
         selector: q.selector,
         originalText: q.selectedText ?? q.text,
@@ -859,26 +912,32 @@ export default defineToolbarApp({
         },
         body: JSON.stringify({
           route,
-          annotations: queue,
+          annotations: pendingItems,
         }),
       });
 
       if (res.ok) {
-        queue.length = 0;
-        queuedRanges.clear();
+        for (const item of pendingItems) {
+          item.status = "done";
+          queuedRanges.delete(item.id);
+        }
         pendingRange = null;
         refreshHighlights();
         renderQueue();
         refreshEditedGlows();
+        void syncServerStatus();
       } else {
+        for (const item of pendingItems) {
+          item.status = "error";
+        }
         saveEditedReviews(route, previousReviews);
+        renderQueue();
         refreshEditedGlows();
         appendLog({
           stage: "error",
           message: `Submit failed (HTTP ${res.status})`,
           timestamp: Date.now(),
         });
-        sendBtn.disabled = false;
       }
     });
   },
