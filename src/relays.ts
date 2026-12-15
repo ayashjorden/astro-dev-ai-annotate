@@ -81,7 +81,7 @@ export function defaultFormatPrompt(batch: AnnotationBatch): string {
   const annotationsText = batch.annotations
     .map(
       (a, idx) =>
-        `${idx + 1}. Selector: ${a.selector}\n   Tag: <${a.tagName}>\n   Text: ${JSON.stringify(a.text)}\n   Context: ${JSON.stringify(a.context)}\n   Requested edit: ${a.comment}`
+        `${idx + 1}. Selector: ${a.selector}\n   Tag: <${a.tagName}>${a.selectedText ? `\n   Selected text: ${JSON.stringify(a.selectedText)}` : ""}\n   Text: ${JSON.stringify(a.text)}\n   Context: ${JSON.stringify(a.context)}\n   Requested edit: ${a.comment}`
     )
     .join("\n\n");
 

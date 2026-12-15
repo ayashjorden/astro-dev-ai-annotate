@@ -4,6 +4,7 @@ export interface AnnotationItem {
   id: string;
   selector: string;
   tagName: string;
+  selectedText?: string;
   text: string;
   context: string;
   route: string;
