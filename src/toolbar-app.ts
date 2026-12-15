@@ -703,11 +703,12 @@ export default defineToolbarApp({
     commentInput.addEventListener("keydown", (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
         e.preventDefault();
+        e.stopPropagation();
         addBtn.click();
       }
     });
 
-    win.addEventListener("keydown", (e) => {
+    listEl.addEventListener("keydown", (e) => {
       if (
         (e.metaKey || e.ctrlKey) &&
         e.key === "Enter" &&
@@ -716,6 +717,7 @@ export default defineToolbarApp({
         !sendBtn.disabled
       ) {
         e.preventDefault();
+        e.stopPropagation();
         sendBtn.click();
       }
     });
