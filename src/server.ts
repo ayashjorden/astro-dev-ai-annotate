@@ -128,10 +128,23 @@ async function captureSrcSnapshot(
   return out;
 }
 
+interface RevertEntry {
+  batchIds: Set<string>;
+  files: Map<string, string>;
+}
+
 export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
   const { projectRoot, relay, csrfToken, endpointPrefix } = options;
   const clients = new Set<ServerResponse>();
-  const revertStack: Array<Map<string, string>> = [];
+  const revertStack: RevertEntry[] = [];
+
+  function getRevertableIds(): string[] {
+    const ids = new Set<string>();
+    for (const entry of revertStack) {
+      for (const id of entry.batchIds) ids.add(id);
+    }
+    return Array.from(ids);
+  }
 
   function broadcast(event: RelayProgressEvent): void {
     const safeEvent: RelayProgressEvent = {
@@ -187,6 +200,7 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
         JSON.stringify({
           ok: true,
           canRevert: revertStack.length > 0,
+          revertableIds: getRevertableIds(),
         })
       );
       return;
@@ -235,7 +249,10 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
           }
         }
         if (changedOriginals.size > 0) {
-          revertStack.push(changedOriginals);
+          revertStack.push({
+            batchIds: new Set(annotations.map((a) => a.id).filter(Boolean)),
+            files: changedOriginals,
+          });
         }
 
         res.statusCode = result.ok ? 200 : 500;
@@ -244,6 +261,7 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
           JSON.stringify({
             ...result,
             canRevert: revertStack.length > 0,
+            revertableIds: getRevertableIds(),
           })
         );
       } catch (err) {
@@ -259,22 +277,43 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
       req.method === "POST" &&
       parsedUrl.pathname === `${endpointPrefix}/revert`
     ) {
-      const snapshot = revertStack.pop();
-      if (!snapshot) {
+      let targetId: string | undefined;
+      try {
+        const body = (await readJsonBody(req)) as { id?: string } | null;
+        if (body && typeof body.id === "string") targetId = body.id;
+      } catch {
+        // Empty body is valid (reverts latest)
+      }
+
+      let idx = revertStack.length - 1;
+      if (targetId) {
+        idx = -1;
+        for (let i = revertStack.length - 1; i >= 0; i--) {
+          if (revertStack[i].batchIds.has(targetId)) {
+            idx = i;
+            break;
+          }
+        }
+      }
+
+      const entry = idx >= 0 ? revertStack.splice(idx, 1)[0] : undefined;
+      if (!entry) {
         res.statusCode = 200;
         res.setHeader("Content-Type", "application/json");
         res.end(
           JSON.stringify({
             ok: true,
             revertedFiles: [],
-            canRevert: false,
+            revertedIds: [],
+            canRevert: revertStack.length > 0,
+            revertableIds: getRevertableIds(),
           })
         );
         return;
       }
 
       const revertedFiles: string[] = [];
-      for (const [filePath, prevContent] of snapshot) {
+      for (const [filePath, prevContent] of entry.files) {
         const safePath = resolveSafeProjectPath(
           projectRoot,
           path.relative(projectRoot, filePath)
@@ -296,7 +335,9 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
         JSON.stringify({
           ok: true,
           revertedFiles,
+          revertedIds: Array.from(entry.batchIds),
           canRevert: revertStack.length > 0,
+          revertableIds: getRevertableIds(),
         })
       );
       return;

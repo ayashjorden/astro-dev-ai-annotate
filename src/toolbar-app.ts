@@ -292,13 +292,7 @@ export default defineToolbarApp({
     doneReviewBtn.className = "done";
     doneReviewBtn.textContent = "Done Reviewing";
     doneReviewBtn.hidden = true;
-    const revertBtn = document.createElement("button");
-    revertBtn.className = "icon-only";
-    revertBtn.title = "Revert last AI edit";
-    revertBtn.setAttribute("aria-label", "Revert last AI edit");
-    revertBtn.disabled = true;
-    revertBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>`;
-    controls.append(pickBtn, sendBtn, doneReviewBtn, revertBtn);
+    controls.append(pickBtn, sendBtn, doneReviewBtn);
 
     const draftMeta = document.createElement("div");
     draftMeta.className = "meta";
@@ -422,16 +416,26 @@ export default defineToolbarApp({
     diffCard.style.cssText = `position:fixed;z-index:2147483646;max-width:340px;padding:10px 12px;border-radius:8px;border:1px solid ${colors.complement};background:#0f172a;color:#f8fafc;font:12px/1.45 ui-sans-serif,system-ui,sans-serif;box-shadow:0 10px 26px rgba(0,0,0,0.45);`;
     const diffBadge = document.createElement("div");
     diffBadge.style.cssText = `font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:${colors.complement};margin-bottom:4px;`;
-    diffBadge.textContent = "Original before AI edit";
+    diffBadge.textContent = "Original";
     const diffOriginal = document.createElement("div");
     diffOriginal.style.cssText = `padding:6px 8px;border-radius:5px;background:${colors.complementRgba};border-left:3px solid ${colors.complement};margin-bottom:6px;white-space:pre-wrap;`;
     const diffNote = document.createElement("div");
     diffNote.style.cssText = "font-size:11px;color:#cbd5e1;margin-bottom:8px;";
+    const diffActions = document.createElement("div");
+    diffActions.style.cssText = "display:flex;align-items:center;gap:6px;";
     const diffDismiss = document.createElement("button");
     diffDismiss.type = "button";
     diffDismiss.textContent = "✓ Dismiss glow";
+    diffDismiss.title = "Keep edit and remove this glow";
     diffDismiss.style.cssText = `padding:3px 8px;font-size:11px;border-radius:5px;border:1px solid ${colors.complement};background:#1e293b;color:#f8fafc;cursor:pointer;`;
-    diffCard.append(diffBadge, diffOriginal, diffNote, diffDismiss);
+    const diffRevertBtn = document.createElement("button");
+    diffRevertBtn.type = "button";
+    diffRevertBtn.title = "Revert this AI edit";
+    diffRevertBtn.setAttribute("aria-label", "Revert this AI edit");
+    diffRevertBtn.style.cssText = `display:inline-flex;align-items:center;justify-content:center;padding:4px;border-radius:5px;border:1px solid #4b5563;background:#1e293b;color:#f8fafc;cursor:pointer;`;
+    diffRevertBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>`;
+    diffActions.append(diffDismiss, diffRevertBtn);
+    diffCard.append(diffBadge, diffOriginal, diffNote, diffActions);
     document.body.appendChild(diffCard);
 
     type QueueItemStatus = "queued" | "in-progress" | "done" | "error";
@@ -441,6 +445,7 @@ export default defineToolbarApp({
 
     const queue: QueuedAnnotation[] = [];
     const queuedRanges = new Map<string, Range>();
+    let revertableIds = new Set<string>();
     let picking = false;
     let hoveredEl: HTMLElement | null = null;
     let hoveredPrevOutline = "";
@@ -526,6 +531,7 @@ export default defineToolbarApp({
       activeDiffId = item.id;
       diffOriginal.textContent = item.originalText;
       diffNote.textContent = `Prompt: ${item.comment}`;
+      diffRevertBtn.hidden = !revertableIds.has(item.id);
 
       const rect = editedEl.getBoundingClientRect();
       // Position diagonally off the top-right corner (or bottom-right if near top)
@@ -601,6 +607,22 @@ export default defineToolbarApp({
         body.append(title, meta);
         main.append(statusEl, body);
 
+        const actions = document.createElement("div");
+        actions.className = "row";
+        actions.style.gap = "4px";
+        if (item.status === "done" && revertableIds.has(item.id)) {
+          const itemRevertBtn = document.createElement("button");
+          itemRevertBtn.className = "icon-only";
+          itemRevertBtn.style.padding = "4px";
+          itemRevertBtn.title = "Revert this AI edit";
+          itemRevertBtn.setAttribute("aria-label", "Revert this AI edit");
+          itemRevertBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>`;
+          itemRevertBtn.addEventListener("click", () => {
+            void revertById(item.id);
+          });
+          actions.append(itemRevertBtn);
+        }
+
         const removeBtn = document.createElement("button");
         removeBtn.textContent = "×";
         removeBtn.addEventListener("click", () => {
@@ -610,7 +632,8 @@ export default defineToolbarApp({
           refreshHighlights();
           renderQueue();
         });
-        row.append(main, removeBtn);
+        actions.append(removeBtn);
+        row.append(main, actions);
         listEl.append(row);
       }
     }
@@ -630,32 +653,50 @@ export default defineToolbarApp({
           `${cfg.endpointPrefix}/status?token=${encodeURIComponent(cfg.csrfToken)}`
         );
         if (res.ok) {
-          const data = (await res.json()) as { canRevert?: boolean };
-          revertBtn.disabled = !data.canRevert;
+          const data = (await res.json()) as { revertableIds?: string[] };
+          revertableIds = new Set(data.revertableIds ?? []);
+          renderQueue();
         }
       } catch {
         // Ignore offline/startup errors
       }
     }
 
-    void syncServerStatus();
-
-    revertBtn.addEventListener("click", async () => {
-      revertBtn.disabled = true;
+    async function revertById(id: string) {
       const res = await fetch(`${cfg.endpointPrefix}/revert`, {
         method: "POST",
         headers: {
+          "Content-Type": "application/json",
           "x-annotate-token": cfg.csrfToken,
         },
+        body: JSON.stringify({ id }),
       });
       if (res.ok) {
-        const data = (await res.json()) as { canRevert?: boolean };
-        revertBtn.disabled = !data.canRevert;
-        saveEditedReviews(window.location.pathname, []);
+        const data = (await res.json()) as {
+          revertedIds?: string[];
+          revertableIds?: string[];
+        };
+        const reverted = new Set(data.revertedIds ?? [id]);
+        revertableIds = new Set(data.revertableIds ?? []);
+        for (let i = queue.length - 1; i >= 0; i--) {
+          if (reverted.has(queue[i].id)) queue.splice(i, 1);
+        }
+        const remaining = loadEditedReviews(window.location.pathname).filter(
+          (i) => !reverted.has(i.id)
+        );
+        saveEditedReviews(window.location.pathname, remaining);
         diffCard.hidden = true;
         refreshEditedGlows();
+        renderQueue();
       }
+    }
+
+    diffRevertBtn.addEventListener("click", () => {
+      if (!activeDiffId) return;
+      void revertById(activeDiffId);
     });
+
+    void syncServerStatus();
 
     const evtSource = new EventSource(
       `${cfg.endpointPrefix}/events?token=${encodeURIComponent(cfg.csrfToken)}`
@@ -917,6 +958,14 @@ export default defineToolbarApp({
       });
 
       if (res.ok) {
+        try {
+          const data = (await res.json()) as { revertableIds?: string[] };
+          if (Array.isArray(data.revertableIds)) {
+            revertableIds = new Set(data.revertableIds);
+          }
+        } catch {
+          // Ignore non-JSON mock responses
+        }
         for (const item of pendingItems) {
           item.status = "done";
           queuedRanges.delete(item.id);
@@ -925,7 +974,6 @@ export default defineToolbarApp({
         refreshHighlights();
         renderQueue();
         refreshEditedGlows();
-        void syncServerStatus();
       } else {
         for (const item of pendingItems) {
           item.status = "error";
