@@ -28,7 +28,7 @@ function buildSelector(el: Element): string {
   if (el.id) return `#${el.id}`;
   const parts: string[] = [];
   let current: Element | null = el;
-  while (current && current !== document.body && parts.length < 4) {
+  while (current && current !== document.body) {
     const tag = current.tagName.toLowerCase();
     let part = tag;
     if (current.classList.length > 0) {
@@ -345,6 +345,19 @@ export default defineToolbarApp({
     }
 
     refreshEditedGlows();
+
+    // Re-apply glows after Astro HMR or ViewTransitions swap DOM content
+    let hmrSyncTimer: number | null = null;
+    const observer = new MutationObserver(() => {
+      if (loadEditedReviews(window.location.pathname).length === 0) return;
+      if (hmrSyncTimer !== null) window.clearTimeout(hmrSyncTimer);
+      hmrSyncTimer = window.setTimeout(() => {
+        hmrSyncTimer = null;
+        refreshEditedGlows();
+      }, 60);
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    document.addEventListener("astro:page-load", refreshEditedGlows);
 
     doneReviewBtn.addEventListener("click", () => {
       saveEditedReviews(window.location.pathname, []);

@@ -138,7 +138,7 @@ export function buildCommandInvocation(
   return { command, args, stdinPayload: null };
 }
 
-export function parseStreamLine(trimmed: string): RelayProgressEvent {
+export function parseStreamLine(trimmed: string): RelayProgressEvent | null {
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
     if (
@@ -170,12 +170,16 @@ export function parseStreamLine(trimmed: string): RelayProgressEvent {
         typeof step.duration_seconds === "number"
           ? ` (${step.duration_seconds.toFixed(1)}s)`
           : "";
-      if (stepType === "agent_response" && state === "DONE") {
-        return {
-          stage: "thinking",
-          message: `Thought${duration}`,
-          timestamp: Date.now(),
-        };
+      if (stepType === "agent_response") {
+        if (state === "DONE") {
+          return {
+            stage: "thinking",
+            message: `Thought${duration}`,
+            timestamp: Date.now(),
+          };
+        }
+        // Skip incremental text_delta chunks to keep the relay log clean
+        return null;
       }
       if (stepType === "tool") {
         const toolName = String(step.tool_name ?? "tool");
@@ -303,7 +307,8 @@ export function commandRelay(options: CommandRelayOptions): RelayAdapter {
           for (const line of lines) {
             const trimmed = line.trim();
             if (!trimmed) continue;
-            emit(parseStreamLine(trimmed));
+            const event = parseStreamLine(trimmed);
+            if (event) emit(event);
           }
         });
 
