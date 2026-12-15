@@ -2,6 +2,8 @@
 
 Zero-production-footprint Astro Dev Toolbar integration for inline page annotations and live zero-step AI relay edits during `astro dev`.
 
+![astro-dev-ai-annotate demo](docs/demo.gif)
+
 ## Features
 
 - **Dev-only by design:** Registers `addDevToolbarApp` and Vite middleware only when `command === "dev"`—`astro build` emits zero client JS or endpoints.
