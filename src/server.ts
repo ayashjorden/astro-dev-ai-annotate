@@ -1,3 +1,4 @@
+import fs from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type {
@@ -73,9 +74,64 @@ export function redactSensitive(text: string, projectRoot?: string): string {
   return out;
 }
 
+const TEXT_EXTS = new Set([
+  ".md",
+  ".mdx",
+  ".astro",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".css",
+  ".json",
+  ".yaml",
+  ".yml",
+]);
+
+async function snapshotDir(
+  rootDir: string,
+  dir: string,
+  out: Map<string, string>
+): Promise<void> {
+  let entries;
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await snapshotDir(rootDir, full, out);
+    } else if (
+      entry.isFile() &&
+      TEXT_EXTS.has(path.extname(entry.name).toLowerCase())
+    ) {
+      try {
+        out.set(full, await fs.readFile(full, "utf-8"));
+      } catch {
+        // Ignore unreadable files
+      }
+    }
+  }
+}
+
+async function captureSrcSnapshot(
+  projectRoot: string
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const srcDir = resolveSafeProjectPath(projectRoot, "src");
+  if (srcDir) {
+    await snapshotDir(projectRoot, srcDir, out);
+  }
+  return out;
+}
+
 export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
   const { projectRoot, relay, csrfToken, endpointPrefix } = options;
   const clients = new Set<ServerResponse>();
+  const revertStack: Array<Map<string, string>> = [];
 
   function broadcast(event: RelayProgressEvent): void {
     const safeEvent: RelayProgressEvent = {
@@ -123,6 +179,21 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
 
     if (
       req.method === "GET" &&
+      parsedUrl.pathname === `${endpointPrefix}/status`
+    ) {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          ok: true,
+          canRevert: revertStack.length > 0,
+        })
+      );
+      return;
+    }
+
+    if (
+      req.method === "GET" &&
       parsedUrl.pathname === `${endpointPrefix}/events`
     ) {
       res.statusCode = 200;
@@ -151,19 +222,83 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
           : [];
         const route = typeof body.route === "string" ? body.route : "/";
 
+        const before = await captureSrcSnapshot(projectRoot);
         const result = await relay.run(
           { projectRoot, route, annotations },
           broadcast
         );
+        const after = await captureSrcSnapshot(projectRoot);
+        const changedOriginals = new Map<string, string>();
+        for (const [filePath, prevContent] of before) {
+          if (after.get(filePath) !== prevContent) {
+            changedOriginals.set(filePath, prevContent);
+          }
+        }
+        if (changedOriginals.size > 0) {
+          revertStack.push(changedOriginals);
+        }
+
         res.statusCode = result.ok ? 200 : 500;
         res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify(result));
+        res.end(
+          JSON.stringify({
+            ...result,
+            canRevert: revertStack.length > 0,
+          })
+        );
       } catch (err) {
         const message = err instanceof Error ? err.message : "Invalid request";
         res.statusCode = 400;
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ ok: false, error: message }));
       }
+      return;
+    }
+
+    if (
+      req.method === "POST" &&
+      parsedUrl.pathname === `${endpointPrefix}/revert`
+    ) {
+      const snapshot = revertStack.pop();
+      if (!snapshot) {
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            ok: true,
+            revertedFiles: [],
+            canRevert: false,
+          })
+        );
+        return;
+      }
+
+      const revertedFiles: string[] = [];
+      for (const [filePath, prevContent] of snapshot) {
+        const safePath = resolveSafeProjectPath(
+          projectRoot,
+          path.relative(projectRoot, filePath)
+        );
+        if (!safePath) continue;
+        await fs.writeFile(safePath, prevContent, "utf-8");
+        revertedFiles.push(path.relative(projectRoot, safePath));
+      }
+
+      broadcast({
+        stage: "done",
+        message: `Reverted ${revertedFiles.length} file(s).`,
+        timestamp: Date.now(),
+      });
+
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          ok: true,
+          revertedFiles,
+          canRevert: revertStack.length > 0,
+        })
+      );
       return;
     }
 

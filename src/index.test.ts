@@ -1,5 +1,8 @@
 import { EventEmitter } from "node:events";
+import fs from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import astroDevAiAnnotate, {
   buildCommandInvocation,
@@ -212,5 +215,56 @@ describe("astroDevAiAnnotate", () => {
     expect(safe).not.toContain("sk-1234567890abcdef1234");
     expect(safe).not.toContain("eyJhbGciOiJIUzI1NiJ9");
     expect(safe).toContain("[REDACTED]");
+  });
+
+  it("snapshots src/ files on submit and restores them on POST /revert", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "annotate-revert-"));
+    const srcDir = path.join(tmpDir, "src");
+    await fs.mkdir(srcDir, { recursive: true });
+    const postPath = path.join(srcDir, "post.md");
+    await fs.writeFile(postPath, "Original content\n", "utf-8");
+
+    const mw = createDevAnnotateMiddleware({
+      projectRoot: tmpDir,
+      csrfToken: "tok",
+      endpointPrefix: "/__astro_ai_annotate",
+      relay: {
+        name: "edit-test",
+        async run() {
+          await fs.writeFile(postPath, "AI edited content\n", "utf-8");
+          return { ok: true, summary: "Edited" };
+        },
+      },
+    });
+
+    const submit = makeMockReqRes({
+      method: "POST",
+      url: "/__astro_ai_annotate/submit",
+      headers: { "x-annotate-token": "tok" },
+      body: { route: "/", annotations: [] },
+    });
+    await mw(submit.req, submit.res, vi.fn());
+    expect(submit.getStatus()).toBe(200);
+    expect(JSON.parse(submit.getBody())).toMatchObject({
+      ok: true,
+      canRevert: true,
+    });
+    expect(await fs.readFile(postPath, "utf-8")).toBe("AI edited content\n");
+
+    const revert = makeMockReqRes({
+      method: "POST",
+      url: "/__astro_ai_annotate/revert",
+      headers: { "x-annotate-token": "tok" },
+    });
+    await mw(revert.req, revert.res, vi.fn());
+    expect(revert.getStatus()).toBe(200);
+    expect(JSON.parse(revert.getBody())).toMatchObject({
+      ok: true,
+      revertedFiles: ["src/post.md"],
+      canRevert: false,
+    });
+    expect(await fs.readFile(postPath, "utf-8")).toBe("Original content\n");
+
+    await fs.rm(tmpDir, { recursive: true, force: true });
   });
 });

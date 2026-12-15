@@ -242,15 +242,26 @@ export default defineToolbarApp({
       .wrap { display: flex; flex-direction: column; gap: 10px; font-family: ui-sans-serif, system-ui, sans-serif; font-size: 13px; color: #e5e7eb; }
       .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
       button { cursor: pointer; display: inline-flex; align-items: center; gap: 6px; border: 1px solid #4b5563; background: #1f2937; color: #f9fafb; border-radius: 6px; padding: 6px 10px; font-size: 12px; }
+      button.icon-only { padding: 6px; justify-content: center; }
+      button.ghost { background: transparent; border-color: transparent; padding: 2px 6px; color: #9ca3af; }
+      button.ghost:hover { color: #f9fafb; background: rgba(255,255,255,0.06); }
       button svg { width: 14px; height: 14px; flex-shrink: 0; }
       button.primary { background: #0f766e; border-color: ${colors.accent}; }
       button.done { border-color: ${colors.complement}; }
       button:disabled { opacity: 0.5; cursor: not-allowed; }
       textarea { width: 100%; min-height: 54px; background: #111827; color: #f9fafb; border: 1px solid #374151; border-radius: 6px; padding: 6px 8px; font: inherit; box-sizing: border-box; }
+      .queue-wrap { display: flex; flex-direction: column; gap: 4px; }
+      .queue-toggle { justify-content: space-between; width: 100%; background: #111827; border-color: #374151; padding: 4px 8px; font-size: 11px; color: #cbd5e1; }
       .list { display: flex; flex-direction: column; gap: 6px; max-height: 150px; overflow: auto; }
       .item { background: #111827; border: 1px solid #374151; border-radius: 6px; padding: 6px 8px; display: flex; justify-content: space-between; gap: 8px; }
       .meta { font-size: 11px; color: #9ca3af; }
-      .log { background: #0b1120; border: 1px solid #1f2937; border-radius: 6px; padding: 6px 8px; max-height: 120px; overflow: auto; font-family: ui-monospace, monospace; font-size: 11px; }
+      .log-wrap { display: flex; flex-direction: column; gap: 4px; }
+      .log-toggle { justify-content: flex-start; width: 100%; background: transparent; border-color: #1f2937; padding: 4px 8px; font-size: 11px; color: #9ca3af; }
+      .log-toggle-status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; text-align: left; }
+      .log-box { position: relative; }
+      .log { background: #0b1120; border: 1px solid #1f2937; border-radius: 6px; padding: 8px 34px 8px 8px; max-height: 120px; min-height: 44px; overflow: auto; font-family: ui-monospace, monospace; font-size: 11px; }
+      .log-clear { position: absolute; top: 6px; right: 6px; padding: 4px; border-radius: 5px; background: #111827; border: 1px solid #374151; color: #9ca3af; }
+      .log-clear:hover { color: #f9fafb; border-color: #4b5563; }
     `;
 
     const wrap = document.createElement("div");
@@ -273,7 +284,13 @@ export default defineToolbarApp({
     doneReviewBtn.className = "done";
     doneReviewBtn.textContent = "Done Reviewing";
     doneReviewBtn.hidden = true;
-    controls.append(pickBtn, sendBtn, doneReviewBtn);
+    const revertBtn = document.createElement("button");
+    revertBtn.className = "icon-only";
+    revertBtn.title = "Revert last AI edit";
+    revertBtn.setAttribute("aria-label", "Revert last AI edit");
+    revertBtn.disabled = true;
+    revertBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>`;
+    controls.append(pickBtn, sendBtn, doneReviewBtn, revertBtn);
 
     const draftMeta = document.createElement("div");
     draftMeta.className = "meta";
@@ -294,40 +311,90 @@ export default defineToolbarApp({
     addBtn.append(addIcon, addLabel);
     addBtn.hidden = true;
 
+    const queueWrap = document.createElement("div");
+    queueWrap.className = "queue-wrap";
+    queueWrap.hidden = true;
+    const queueToggleBtn = document.createElement("button");
+    queueToggleBtn.className = "queue-toggle";
+    const queueToggleLabel = document.createElement("span");
+    queueToggleLabel.textContent = "Annotation Queue (0)";
+    const queueCaret = document.createElement("span");
+    queueCaret.style.display = "inline-flex";
+    queueToggleBtn.append(queueToggleLabel, queueCaret);
+
     const listEl = document.createElement("div");
     listEl.className = "list";
     listEl.tabIndex = 0;
+    queueWrap.append(queueToggleBtn, listEl);
 
-    const logHeader = document.createElement("div");
-    logHeader.className = "row";
-    logHeader.style.justifyContent = "space-between";
-    const logLabel = document.createElement("span");
-    logLabel.className = "meta";
-    logLabel.textContent = "AI Relay Log";
+    const logWrap = document.createElement("div");
+    logWrap.className = "log-wrap";
+    const logToggleBtn = document.createElement("button");
+    logToggleBtn.className = "log-toggle";
+    const logCaret = document.createElement("span");
+    logCaret.style.display = "inline-flex";
+    const logToggleStatus = document.createElement("span");
+    logToggleStatus.className = "log-toggle-status";
+    logToggleStatus.textContent = "AI Relay Log · idle";
+    logToggleBtn.append(logCaret, logToggleStatus);
+
+    const logBoxWrap = document.createElement("div");
+    logBoxWrap.className = "log-box";
+    logBoxWrap.hidden = true;
+
     const clearLogBtn = document.createElement("button");
-    clearLogBtn.textContent = "Clear Log";
-    clearLogBtn.style.padding = "2px 8px";
-    clearLogBtn.style.fontSize = "11px";
-    logHeader.append(logLabel, clearLogBtn);
+    clearLogBtn.className = "log-clear icon-only";
+    clearLogBtn.title = "Clear log";
+    clearLogBtn.setAttribute("aria-label", "Clear log");
+    clearLogBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="M8 10h4"/><path d="M8 14h6"/><path d="M17 3l4 4"/><path d="M21 3l-4 4"/></svg>`;
 
     const logEl = document.createElement("div");
     logEl.className = "log";
     logEl.textContent = "AI relay idle.";
+    logBoxWrap.append(logEl, clearLogBtn);
+    logWrap.append(logToggleBtn, logBoxWrap);
+
+    function setCaretIcon(el: HTMLElement, expanded: boolean) {
+      el.innerHTML = expanded
+        ? `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>`
+        : `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>`;
+    }
+
+    let queueExpanded = true;
+    let logExpanded = false;
+    setCaretIcon(queueCaret, queueExpanded);
+    setCaretIcon(logCaret, logExpanded);
+
+    queueToggleBtn.addEventListener("click", () => {
+      queueExpanded = !queueExpanded;
+      listEl.hidden = !queueExpanded;
+      setCaretIcon(queueCaret, queueExpanded);
+    });
+
+    logToggleBtn.addEventListener("click", () => {
+      logExpanded = !logExpanded;
+      logBoxWrap.hidden = !logExpanded;
+      setCaretIcon(logCaret, logExpanded);
+    });
 
     clearLogBtn.addEventListener("click", () => {
       logEl.replaceChildren();
       logEl.textContent = "AI relay idle.";
+      logToggleStatus.textContent = "AI Relay Log · idle";
     });
 
-    wrap.append(
-      controls,
-      draftMeta,
-      commentInput,
-      addBtn,
-      listEl,
-      logHeader,
-      logEl
-    );
+    // Clicking outside the annotation queue collapses it
+    win.addEventListener("mousedown", (e) => {
+      if (queue.length === 0 || !queueExpanded) return;
+      const target = e.target as Node | null;
+      if (target && !queueWrap.contains(target) && target !== addBtn) {
+        queueExpanded = false;
+        listEl.hidden = true;
+        setCaretIcon(queueCaret, false);
+      }
+    });
+
+    wrap.append(controls, draftMeta, commentInput, addBtn, queueWrap, logWrap);
     win.append(style, wrap);
     canvas.appendChild(win);
 
@@ -481,6 +548,10 @@ export default defineToolbarApp({
     function renderQueue() {
       sendLabel.textContent = `Send to AI (${queue.length})`;
       sendBtn.disabled = queue.length === 0;
+      queueWrap.hidden = queue.length === 0;
+      queueToggleLabel.textContent = `Annotation Queue (${queue.length})`;
+      listEl.hidden = !queueExpanded;
+      setCaretIcon(queueCaret, queueExpanded);
       listEl.replaceChildren();
       for (const item of queue) {
         const row = document.createElement("div");
@@ -512,10 +583,45 @@ export default defineToolbarApp({
 
     function appendLog(event: RelayProgressEvent) {
       const line = document.createElement("div");
-      line.textContent = `[${event.stage}] ${event.message}`;
+      const text = `[${event.stage}] ${event.message}`;
+      line.textContent = text;
       logEl.append(line);
       logEl.scrollTop = logEl.scrollHeight;
+      logToggleStatus.textContent = `AI Relay Log · ${text}`;
     }
+
+    async function syncServerStatus() {
+      try {
+        const res = await fetch(
+          `${cfg.endpointPrefix}/status?token=${encodeURIComponent(cfg.csrfToken)}`
+        );
+        if (res.ok) {
+          const data = (await res.json()) as { canRevert?: boolean };
+          revertBtn.disabled = !data.canRevert;
+        }
+      } catch {
+        // Ignore offline/startup errors
+      }
+    }
+
+    void syncServerStatus();
+
+    revertBtn.addEventListener("click", async () => {
+      revertBtn.disabled = true;
+      const res = await fetch(`${cfg.endpointPrefix}/revert`, {
+        method: "POST",
+        headers: {
+          "x-annotate-token": cfg.csrfToken,
+        },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { canRevert?: boolean };
+        revertBtn.disabled = !data.canRevert;
+        saveEditedReviews(window.location.pathname, []);
+        diffCard.hidden = true;
+        refreshEditedGlows();
+      }
+    });
 
     const evtSource = new EventSource(
       `${cfg.endpointPrefix}/events?token=${encodeURIComponent(cfg.csrfToken)}`
@@ -526,6 +632,7 @@ export default defineToolbarApp({
         appendLog(parsed);
         if (parsed.stage === "done") {
           refreshEditedGlows();
+          void syncServerStatus();
         }
       } catch {
         // Ignore keepalive or malformed event
@@ -695,6 +802,7 @@ export default defineToolbarApp({
       selectedText = undefined;
       draftMeta.textContent =
         "Added to queue. Highlight more text, Pick Element, or Send to AI.";
+      queueExpanded = true;
       refreshHighlights();
       renderQueue();
       listEl.focus();
