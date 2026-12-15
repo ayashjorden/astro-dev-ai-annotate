@@ -9,7 +9,7 @@ Zero-production-footprint Astro Dev Toolbar integration for inline page annotati
 - **Dev-only by design:** Registers `addDevToolbarApp` and Vite middleware only when `command === "dev"`—`astro build` emits zero client JS or endpoints.
 - **Inline element picker & queue:** Pick any element on `localhost`, attach an edit note, and queue multiple annotations before sending in one click.
 - **Live AI relay stream:** Streams real-time `thinking` / `reading` / `editing` / `done` / `error` progress back to the Dev Toolbar via SSE.
-- **Pluggable `RelayAdapter`:** Ships with `commandRelay`, `webhookRelay`, and `mockRelay`, or bring your own `{ name, run(batch, emit) }`.
+- **Pluggable `RelayAdapter`:** Ships with `commandRelay`, `openAiRelay`, `webhookRelay`, and `mockRelay`, or bring your own `{ name, run(batch, emit) }`.
 
 ## Install
 
@@ -35,6 +35,32 @@ export default defineConfig({
   ],
 });
 ```
+
+### Direct OpenAI-Compatible Relay (`openAiRelay`)
+
+Use `openAiRelay` to send annotations directly to an OpenAI-compatible Chat Completions endpoint without spawning a local CLI:
+
+```ts
+// astro.config.ts
+import { defineConfig } from "astro/config";
+import astroDevAiAnnotate, { openAiRelay } from "astro-dev-ai-annotate";
+
+export default defineConfig({
+  integrations: [
+    astroDevAiAnnotate({
+      relay: openAiRelay({
+        model: "gpt-4o-mini",
+        // baseUrl: "https://api.openai.com/v1", // or any OpenAI-compatible endpoint
+        // apiKey: process.env.OPENAI_API_KEY,   // or getToken: async () => await getOAuthToken()
+        // allowedPaths: ["src/content"],        // sandboxed via resolveSafeProjectPath
+        // timeoutMs: 120_000,
+      }),
+    }),
+  ],
+});
+```
+
+`openAiRelay` scans files under `allowedPaths` (default `["src/content"]`), requests targeted `{ file, target, replacement }` edits from the model, enforces `resolveSafeProjectPath` + `allowedPaths` before any write, and streams `thinking` / `reading` / `editing` / `done` progress events.
 
 ## Security Model
 

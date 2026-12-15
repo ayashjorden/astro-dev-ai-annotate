@@ -20,10 +20,12 @@ export {
   commandRelay,
   defaultFormatPrompt,
   mockRelay,
+  openAiRelay,
   webhookRelay,
   type CommandPreset,
   type CommandRelayOptions,
   type MockRelayOptions,
+  type OpenAiRelayOptions,
   type WebhookRelayOptions,
 } from "./relays.js";
 

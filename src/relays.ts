@@ -1,4 +1,7 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { resolveSafeProjectPath } from "./server.js";
 import type {
   AnnotationBatch,
   RelayAdapter,
@@ -395,6 +398,365 @@ export function webhookRelay(options: WebhookRelayOptions): RelayAdapter {
         summary,
         editedFiles: data.editedFiles,
       };
+    },
+  };
+}
+
+export interface OpenAiRelayOptions {
+  /** OpenAI-compatible API base URL (defaults to "https://api.openai.com/v1"). */
+  baseUrl?: string;
+  /** Model identifier (e.g., "gpt-4o-mini"). */
+  model: string;
+  /** API key (defaults to `process.env.OPENAI_API_KEY`). */
+  apiKey?: string;
+  /** Async token provider for OAuth/SSO helpers (takes precedence over `apiKey`). */
+  getToken?: () => Promise<string>;
+  /** Project-relative paths the LLM is allowed to read and edit (defaults to `["src/content"]`). */
+  allowedPaths?: string[];
+  /** Request timeout in milliseconds (defaults to 120_000). */
+  timeoutMs?: number;
+  /** Custom `fetch` implementation for testing. */
+  fetchImpl?: typeof fetch;
+}
+
+interface OpenAiTargetedEdit {
+  file: string;
+  target: string;
+  replacement: string;
+}
+
+interface OpenAiRelayResponsePayload {
+  summary?: string;
+  edits?: OpenAiTargetedEdit[];
+}
+
+const CONTENT_EXTS = new Set([
+  ".md",
+  ".mdx",
+  ".astro",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".css",
+  ".json",
+  ".yaml",
+  ".yml",
+  ".txt",
+  ".html",
+]);
+
+function resolveAllowedProjectPath(
+  projectRoot: string,
+  targetPath: string,
+  allowedPaths: string[]
+): string | null {
+  const resolvedTarget = resolveSafeProjectPath(projectRoot, targetPath);
+  if (!resolvedTarget) return null;
+
+  for (const allowed of allowedPaths) {
+    const resolvedAllowed = resolveSafeProjectPath(projectRoot, allowed);
+    if (!resolvedAllowed) continue;
+    if (
+      resolvedTarget === resolvedAllowed ||
+      resolvedTarget.startsWith(resolvedAllowed + path.sep)
+    ) {
+      return resolvedTarget;
+    }
+  }
+  return null;
+}
+
+async function collectAllowedFiles(
+  projectRoot: string,
+  entryPath: string,
+  out: Map<string, string>
+): Promise<void> {
+  let stat;
+  try {
+    stat = await fs.stat(entryPath);
+  } catch {
+    return;
+  }
+
+  if (stat.isFile()) {
+    if (!CONTENT_EXTS.has(path.extname(entryPath).toLowerCase())) return;
+    try {
+      const rel = path
+        .relative(projectRoot, entryPath)
+        .split(path.sep)
+        .join("/");
+      out.set(rel, await fs.readFile(entryPath, "utf-8"));
+    } catch {
+      // Ignore unreadable files
+    }
+    return;
+  }
+
+  if (!stat.isDirectory()) return;
+
+  let entries;
+  try {
+    entries = await fs.readdir(entryPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+    await collectAllowedFiles(
+      projectRoot,
+      path.join(entryPath, entry.name),
+      out
+    );
+  }
+}
+
+function stripJsonCodeFence(raw: string): string {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return match ? match[1].trim() : trimmed;
+}
+
+/**
+ * Relay annotations directly to an OpenAI-compatible Chat Completions endpoint
+ * and apply targeted `{ file, target, replacement }` edits inside `allowedPaths`.
+ */
+export function openAiRelay(options: OpenAiRelayOptions): RelayAdapter {
+  const baseUrl = (options.baseUrl ?? "https://api.openai.com/v1").replace(
+    /\/+$/,
+    ""
+  );
+  const allowedPaths = options.allowedPaths ?? ["src/content"];
+  const timeoutMs = options.timeoutMs ?? 120_000;
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+
+  return {
+    name: `openai:${options.model}`,
+    async run(
+      batch: AnnotationBatch,
+      emit: (event: RelayProgressEvent) => void
+    ): Promise<RelayResult> {
+      const fail = (message: string): RelayResult => {
+        emit({ stage: "error", message, timestamp: Date.now() });
+        return { ok: false, summary: message, error: message };
+      };
+
+      emit({
+        stage: "thinking",
+        message: `Reviewing ${batch.annotations.length} annotation(s) on ${batch.route} with ${options.model}...`,
+        timestamp: Date.now(),
+      });
+
+      let token: string | undefined;
+      try {
+        token = options.getToken
+          ? await options.getToken()
+          : (options.apiKey ?? process.env.OPENAI_API_KEY);
+      } catch (err) {
+        return fail(
+          `Failed to resolve OpenAI auth token: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+
+      if (!token || !token.trim()) {
+        return fail(
+          "Missing OpenAI API key or token (set apiKey, getToken, or OPENAI_API_KEY)."
+        );
+      }
+
+      emit({
+        stage: "reading",
+        message: `Scanning allowed paths (${allowedPaths.join(", ")})...`,
+        timestamp: Date.now(),
+      });
+
+      const candidateFiles = new Map<string, string>();
+      for (const allowed of allowedPaths) {
+        const resolvedAllowed = resolveSafeProjectPath(
+          batch.projectRoot,
+          allowed
+        );
+        if (!resolvedAllowed) continue;
+        await collectAllowedFiles(
+          batch.projectRoot,
+          resolvedAllowed,
+          candidateFiles
+        );
+      }
+
+      if (candidateFiles.size === 0) {
+        return fail(
+          `No readable content files found under allowedPaths (${allowedPaths.join(", ")}).`
+        );
+      }
+
+      const filesSection = Array.from(candidateFiles.entries())
+        .map(([rel, content]) => `--- FILE: ${rel} ---\n${content}`)
+        .join("\n\n");
+
+      const systemPrompt = [
+        "You are an expert Astro content editor.",
+        "Apply the requested annotations using minimal, exact targeted edits.",
+        `You may ONLY edit files inside: ${allowedPaths.join(", ")}.`,
+        "Respond with a JSON object matching this exact schema:",
+        '{ "summary": "brief summary", "edits": [{ "file": "relative/path", "target": "exact existing substring", "replacement": "new substring" }] }',
+        "Each `target` must be an exact, non-empty substring present in the corresponding file.",
+      ].join("\n");
+
+      const userPrompt = [
+        defaultFormatPrompt(batch),
+        "",
+        "Available files:",
+        filesSection,
+      ].join("\n");
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+      let responseData: {
+        choices?: Array<{ message?: { content?: string | null } }>;
+      };
+
+      try {
+        const res = await fetchFn(`${baseUrl}/chat/completions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            model: options.model,
+            messages: [
+              { role: "system", content: systemPrompt },
+              { role: "user", content: userPrompt },
+            ],
+            response_format: { type: "json_object" },
+          }),
+          signal: controller.signal,
+        });
+
+        if (!res.ok) {
+          const detail = await res.text().catch(() => "");
+          return fail(
+            `OpenAI API returned HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`
+          );
+        }
+
+        responseData = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string | null } }>;
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return fail(`OpenAI request failed: ${msg}`);
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const rawContent = responseData.choices?.[0]?.message?.content;
+      if (typeof rawContent !== "string" || !rawContent.trim()) {
+        return fail("OpenAI response did not include message content.");
+      }
+
+      let parsed: OpenAiRelayResponsePayload;
+      try {
+        parsed = JSON.parse(
+          stripJsonCodeFence(rawContent)
+        ) as OpenAiRelayResponsePayload;
+      } catch (err) {
+        return fail(
+          `Failed to parse OpenAI JSON response: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+
+      if (!Array.isArray(parsed.edits)) {
+        return fail("OpenAI JSON response must include an `edits` array.");
+      }
+
+      emit({
+        stage: "editing",
+        message: `Applying ${parsed.edits.length} targeted edit(s)...`,
+        timestamp: Date.now(),
+      });
+
+      const stagedContents = new Map<string, string>();
+      const stagedRelPaths = new Map<string, string>();
+
+      for (const edit of parsed.edits) {
+        if (
+          !edit ||
+          typeof edit.file !== "string" ||
+          typeof edit.target !== "string" ||
+          typeof edit.replacement !== "string" ||
+          edit.target.length === 0
+        ) {
+          return fail(
+            "Invalid edit entry: each edit requires non-empty `file`, `target`, and `replacement` strings."
+          );
+        }
+
+        const safePath = resolveAllowedProjectPath(
+          batch.projectRoot,
+          edit.file,
+          allowedPaths
+        );
+        if (!safePath) {
+          return fail(
+            `Rejected edit outside allowedPaths (${allowedPaths.join(", ")}): ${edit.file}`
+          );
+        }
+
+        let currentContent = stagedContents.get(safePath);
+        if (currentContent === undefined) {
+          try {
+            currentContent = await fs.readFile(safePath, "utf-8");
+          } catch {
+            return fail(
+              `Target file does not exist or is unreadable: ${edit.file}`
+            );
+          }
+        }
+
+        if (!currentContent.includes(edit.target)) {
+          return fail(`Target text not found in ${edit.file}.`);
+        }
+
+        const updated = currentContent.replace(
+          edit.target,
+          () => edit.replacement
+        );
+        stagedContents.set(safePath, updated);
+        stagedRelPaths.set(
+          safePath,
+          path.relative(batch.projectRoot, safePath).split(path.sep).join("/")
+        );
+      }
+
+      const editedFiles: string[] = [];
+      for (const [safePath, updated] of stagedContents) {
+        await fs.writeFile(safePath, updated, "utf-8");
+        const rel = stagedRelPaths.get(safePath)!;
+        editedFiles.push(rel);
+        emit({
+          stage: "editing",
+          message: `Updated ${rel}`,
+          file: rel,
+          timestamp: Date.now(),
+        });
+      }
+
+      const summary =
+        typeof parsed.summary === "string" && parsed.summary.trim()
+          ? parsed.summary.trim()
+          : `Applied ${parsed.edits.length} edit(s) across ${editedFiles.length} file(s).`;
+
+      emit({
+        stage: "done",
+        message: summary,
+        timestamp: Date.now(),
+      });
+
+      return { ok: true, summary, editedFiles };
     },
   };
 }
