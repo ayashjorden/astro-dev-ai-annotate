@@ -33,7 +33,7 @@ export function mockRelay(options: MockRelayOptions = {}): RelayAdapter {
 
       emit({
         stage: "reading",
-        message: `Locating source content under ${batch.projectRoot}...`,
+        message: "Locating source content under ./src/content/...",
         timestamp: Date.now(),
       });
       await wait(delayMs);

@@ -211,7 +211,8 @@ export default defineToolbarApp({
     style.textContent = `
       .wrap { display: flex; flex-direction: column; gap: 10px; font-family: ui-sans-serif, system-ui, sans-serif; font-size: 13px; color: #e5e7eb; }
       .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-      button { cursor: pointer; border: 1px solid #4b5563; background: #1f2937; color: #f9fafb; border-radius: 6px; padding: 6px 10px; font-size: 12px; }
+      button { cursor: pointer; display: inline-flex; align-items: center; gap: 6px; border: 1px solid #4b5563; background: #1f2937; color: #f9fafb; border-radius: 6px; padding: 6px 10px; font-size: 12px; }
+      button svg { width: 14px; height: 14px; flex-shrink: 0; }
       button.primary { background: #0f766e; border-color: ${colors.accent}; }
       button.done { border-color: ${colors.complement}; }
       button:disabled { opacity: 0.5; cursor: not-allowed; }
@@ -229,9 +230,14 @@ export default defineToolbarApp({
     controls.className = "row";
     const pickBtn = document.createElement("button");
     pickBtn.textContent = "Pick Element";
+    const sendIcon = document.createElement("span");
+    sendIcon.style.display = "inline-flex";
+    sendIcon.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="M8 10h4"/><path d="M8 14h6"/><path d="M18 2l.7 2.1L21 4.8l-2.3.7L18 7.6l-.7-2.1L15 4.8l2.3-.7L18 2z" fill="currentColor" stroke="none"/><path d="M13.5 6.5l.45 1.35 1.35.45-1.35.45-.45 1.35-.45-1.35-1.35-.45 1.35-.45.45-1.35z" fill="currentColor" stroke="none"/></svg>`;
+    const sendLabel = document.createElement("span");
+    sendLabel.textContent = "Send to AI (0)";
     const sendBtn = document.createElement("button");
     sendBtn.className = "primary";
-    sendBtn.textContent = "Send to AI (0)";
+    sendBtn.append(sendIcon, sendLabel);
     sendBtn.disabled = true;
     const doneReviewBtn = document.createElement("button");
     doneReviewBtn.className = "done";
@@ -246,15 +252,21 @@ export default defineToolbarApp({
 
     const commentInput = document.createElement("textarea");
     commentInput.placeholder =
-      "Describe the edit you want for the selected text or element...";
+      "Describe the edit you want... (Cmd/Ctrl+Enter to queue)";
     commentInput.hidden = true;
 
+    const addIcon = document.createElement("span");
+    addIcon.style.display = "inline-flex";
+    addIcon.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="M8 10h4"/><path d="M8 14h6"/><path d="M18 3v6"/><path d="M15 6h6"/></svg>`;
+    const addLabel = document.createElement("span");
+    addLabel.textContent = "Add to Queue";
     const addBtn = document.createElement("button");
-    addBtn.textContent = "Add to Queue";
+    addBtn.append(addIcon, addLabel);
     addBtn.hidden = true;
 
     const listEl = document.createElement("div");
     listEl.className = "list";
+    listEl.tabIndex = 0;
 
     const logHeader = document.createElement("div");
     logHeader.className = "row";
@@ -437,7 +449,7 @@ export default defineToolbarApp({
     }
 
     function renderQueue() {
-      sendBtn.textContent = `Send to AI (${queue.length})`;
+      sendLabel.textContent = `Send to AI (${queue.length})`;
       sendBtn.disabled = queue.length === 0;
       listEl.replaceChildren();
       for (const item of queue) {
@@ -655,6 +667,27 @@ export default defineToolbarApp({
         "Added to queue. Highlight more text, Pick Element, or Send to AI.";
       refreshHighlights();
       renderQueue();
+      listEl.focus();
+    });
+
+    commentInput.addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        addBtn.click();
+      }
+    });
+
+    win.addEventListener("keydown", (e) => {
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.key === "Enter" &&
+        commentInput.hidden &&
+        queue.length > 0 &&
+        !sendBtn.disabled
+      ) {
+        e.preventDefault();
+        sendBtn.click();
+      }
     });
 
     sendBtn.addEventListener("click", async () => {

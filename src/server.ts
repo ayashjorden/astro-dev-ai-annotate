@@ -54,12 +54,36 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString("utf-8"));
 }
 
+const SECRET_PATTERNS: RegExp[] = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+  /\bBearer\s+[A-Za-z0-9._-]{12,}/gi,
+  /\bsk-[A-Za-z0-9_-]{16,}/g,
+  /\bgh[po]_[A-Za-z0-9]{20,}/g,
+  /\bAIza[0-9A-Za-z_-]{20,}/g,
+];
+
+export function redactSensitive(text: string, projectRoot?: string): string {
+  let out = text;
+  if (projectRoot) {
+    out = out.split(projectRoot).join(".");
+  }
+  for (const pattern of SECRET_PATTERNS) {
+    out = out.replace(pattern, "[REDACTED]");
+  }
+  return out;
+}
+
 export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
   const { projectRoot, relay, csrfToken, endpointPrefix } = options;
   const clients = new Set<ServerResponse>();
 
   function broadcast(event: RelayProgressEvent): void {
-    const payload = `data: ${JSON.stringify(event)}\n\n`;
+    const safeEvent: RelayProgressEvent = {
+      ...event,
+      message: redactSensitive(event.message, projectRoot),
+      file: event.file ? redactSensitive(event.file, projectRoot) : undefined,
+    };
+    const payload = `data: ${JSON.stringify(safeEvent)}\n\n`;
     for (const res of clients) {
       res.write(payload);
     }

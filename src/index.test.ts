@@ -9,6 +9,7 @@ import {
   createDevAnnotateMiddleware,
   isLocalOrigin,
   isLoopbackHost,
+  redactSensitive,
   resolveSafeProjectPath,
 } from "./server.js";
 
@@ -200,5 +201,16 @@ describe("astroDevAiAnnotate", () => {
     expect(customInv.command).toBe("my-cli");
     expect(customInv.args).toEqual(["--json"]);
     expect(customInv.stdinPayload).toContain('"Make clearer"');
+  });
+
+  it("redacts tokens, private keys, and projectRoot paths from log messages", () => {
+    const raw =
+      "Error in /Users/alice/blog/src/post.md with sk-1234567890abcdef1234 and Bearer eyJhbGciOiJIUzI1NiJ9";
+    const safe = redactSensitive(raw, "/Users/alice/blog");
+    expect(safe).not.toContain("/Users/alice/blog");
+    expect(safe).toContain("./src/post.md");
+    expect(safe).not.toContain("sk-1234567890abcdef1234");
+    expect(safe).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+    expect(safe).toContain("[REDACTED]");
   });
 });
