@@ -1,0 +1,55 @@
+{
+  "name": "astro-dev-ai-annotate",
+  "version": "0.1.0",
+  "description": "Zero-prod-footprint Astro Dev Toolbar integration for inline page annotations and live zero-step AI relay edits.",
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "keywords": [
+    "astro",
+    "astro-integration",
+    "astro-dev-toolbar",
+    "dev-toolbar",
+    "ai",
+    "annotations",
+    "hmr"
+  ],
+  "author": "Jordan Bar <ayash.jorden@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ayashjorden/astro-dev-ai-annotate.git"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./toolbar-app": {
+      "types": "./dist/toolbar-app.d.ts",
+      "import": "./dist/toolbar-app.js"
+    }
+  },
+  "files": [
+    "dist",
+    ".agents/skills"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "prepare": "pnpm build",
+    "test": "vitest run",
+    "lint": "eslint .",
+    "format": "prettier --write ."
+  },
+  "peerDependencies": {
+    "astro": "^5.0.0 || ^6.0.0 || ^7.0.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.21.0",
+    "@types/node": "^24.0.0",
+    "astro": "^7.4.12",
+    "eslint": "^10.15.0",
+    "prettier": "^3.5.0",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.25.0",
+    "vitest": "^3.0.7"
+  }
+}

@@ -1,0 +1,30 @@
+module Workflow
+
+name: String
+
+on: Dynamic
+
+permissions: Dynamic?
+
+jobs: Mapping<String, Job>
+
+class Job {
+  name: String?
+  `runs-on`: String = "ubuntu-latest"
+  `timeout-minutes`: Int?
+  steps: Listing<Step>
+}
+
+class Step {
+  name: String?
+  uses: String?
+  with: Dynamic?
+  env: Dynamic?
+  run: String?
+}
+
+output {
+  renderer = new YamlRenderer {
+    omitNullProperties = true
+  }
+}

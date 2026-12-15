@@ -1,0 +1,48 @@
+min_version = "2026.5.1"
+
+[settings]
+experimental = true
+lockfile = true
+lockfile_platforms = ["macos-arm64", "linux-x64"]
+env_shell_expand = true
+
+[tools]
+node = "24"
+pnpm = "10"
+hk = "2.16"
+pkl = "0.31"
+editorconfig-checker = "4.0"
+
+[env]
+_.path = ["node_modules/.bin"]
+
+[tasks.install]
+description = "Install dependencies with pnpm"
+run = "pnpm install --frozen-lockfile"
+
+[tasks.gen]
+description = "Generate CI workflow from Pkl"
+sources = [".github/workflows/pkl/**/*.pkl"]
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+
+pkl eval --multiple-file-output-path=.github/workflows .github/workflows/pkl/index.pkl
+prettier --write .github/workflows/*.yml
+"""
+
+[tasks.build]
+description = "Build ESM bundle and TypeScript declarations"
+run = "pnpm build"
+
+[tasks.test]
+description = "Run Vitest unit tests"
+run = "pnpm test"
+
+[tasks.lint]
+description = "Run hk checks"
+run = "hk check"
+
+[tasks.fix]
+description = "Auto-fix formatting and lint issues via hk"
+run = "hk fix"

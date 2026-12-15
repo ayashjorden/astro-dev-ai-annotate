@@ -1,0 +1,23 @@
+import "ci.pkl"
+import "release.pkl"
+
+local actionRefs: Mapping<String, String> = new {
+  ["actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"] = "v7.0.1"
+  ["jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca"] = "v5.6.0"
+}
+
+function annotateUses(yaml: String): String =
+  actionRefs.fold(yaml, (acc, action, ver) ->
+    acc.replaceAll("uses: \(action)", "uses: \(action) # \(ver)")
+  )
+
+output {
+  files {
+    ["ci.yml"] {
+      text = annotateUses(ci.output.text)
+    }
+    ["release.yml"] {
+      text = annotateUses(release.output.text)
+    }
+  }
+}

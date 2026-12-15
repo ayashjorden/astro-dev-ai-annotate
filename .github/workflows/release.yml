@@ -1,0 +1,35 @@
+name: Release
+"on":
+  push:
+    tags:
+      - v*
+permissions:
+  contents: write
+  id-token: write
+jobs:
+  release:
+    name: Verify & Create GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup mise
+        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          cache: true
+          install: true
+      - name: Install dependencies
+        run: mise run install
+      - name: Run hk checks
+        run: mise run lint
+      - name: Run tests
+        run: mise run test
+      - name: Build package
+        run: mise run build
+      - name: Stage npm release
+        run: mise exec -- sh -c "npm install -g npm@latest && npm stage publish --provenance --access public"
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --generate-notes
