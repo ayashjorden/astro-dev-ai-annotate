@@ -239,6 +239,7 @@ export default defineToolbarApp({
     const win = document.createElement("astro-dev-toolbar-window");
     const style = document.createElement("style");
     style.textContent = `
+      [hidden] { display: none !important; }
       .wrap { display: flex; flex-direction: column; gap: 10px; font-family: ui-sans-serif, system-ui, sans-serif; font-size: 13px; color: #e5e7eb; }
       .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
       button { cursor: pointer; display: inline-flex; align-items: center; gap: 6px; border: 1px solid #4b5563; background: #1f2937; color: #f9fafb; border-radius: 6px; padding: 6px 10px; font-size: 12px; }
@@ -249,7 +250,10 @@ export default defineToolbarApp({
       button.primary { background: #0f766e; border-color: ${colors.accent}; }
       button.done { border-color: ${colors.complement}; }
       button:disabled { opacity: 0.5; cursor: not-allowed; }
-      textarea { width: 100%; min-height: 54px; background: #111827; color: #f9fafb; border: 1px solid #374151; border-radius: 6px; padding: 6px 8px; font: inherit; box-sizing: border-box; }
+      .composer { position: relative; }
+      textarea { width: 100%; min-height: 54px; background: #111827; color: #f9fafb; border: 1px solid #374151; border-radius: 6px; padding: 6px 36px 6px 8px; font: inherit; box-sizing: border-box; resize: vertical; }
+      .add-corner { position: absolute; bottom: 6px; right: 6px; padding: 4px; border-radius: 5px; background: #1f2937; border: 1px solid #374151; color: #cbd5e1; }
+      .add-corner:hover { color: #f9fafb; border-color: ${colors.accent}; }
       .queue-wrap { display: flex; flex-direction: column; gap: 4px; }
       .queue-toggle { justify-content: space-between; width: 100%; background: #111827; border-color: #374151; padding: 4px 8px; font-size: 11px; color: #cbd5e1; }
       .list { display: flex; flex-direction: column; gap: 6px; max-height: 150px; overflow: auto; }
@@ -294,24 +298,32 @@ export default defineToolbarApp({
     doneReviewBtn.hidden = true;
     controls.append(pickBtn, sendBtn, doneReviewBtn);
 
+    const draftRow = document.createElement("div");
+    draftRow.className = "row";
+    draftRow.style.justifyContent = "space-between";
     const draftMeta = document.createElement("div");
     draftMeta.className = "meta";
     draftMeta.textContent =
-      "Highlight text on the page for the Annotate pill, or click Pick Element.";
+      "Target: Whole page (or highlight text / Pick Element)";
+    const clearTargetBtn = document.createElement("button");
+    clearTargetBtn.className = "ghost";
+    clearTargetBtn.textContent = "× Whole page";
+    clearTargetBtn.style.fontSize = "11px";
+    clearTargetBtn.hidden = true;
+    draftRow.append(draftMeta, clearTargetBtn);
 
+    const composer = document.createElement("div");
+    composer.className = "composer";
     const commentInput = document.createElement("textarea");
     commentInput.placeholder =
-      "Describe the edit you want... (Cmd/Ctrl+Enter to queue)";
-    commentInput.hidden = true;
+      "Add whole-page note or edit... (Cmd/Ctrl+Enter to queue)";
 
-    const addIcon = document.createElement("span");
-    addIcon.style.display = "inline-flex";
-    addIcon.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="M8 10h4"/><path d="M8 14h6"/><path d="M18 3v6"/><path d="M15 6h6"/></svg>`;
-    const addLabel = document.createElement("span");
-    addLabel.textContent = "Add to Queue";
     const addBtn = document.createElement("button");
-    addBtn.append(addIcon, addLabel);
-    addBtn.hidden = true;
+    addBtn.className = "add-corner icon-only";
+    addBtn.title = "Add to queue (Cmd/Ctrl+Enter)";
+    addBtn.setAttribute("aria-label", "Add to queue");
+    addBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="M8 10h4"/><path d="M8 14h6"/><path d="M18 3v6"/><path d="M15 6h6"/></svg>`;
+    composer.append(commentInput, addBtn);
 
     const queueWrap = document.createElement("div");
     queueWrap.className = "queue-wrap";
@@ -396,7 +408,7 @@ export default defineToolbarApp({
       }
     });
 
-    wrap.append(controls, draftMeta, commentInput, addBtn, queueWrap, logWrap);
+    wrap.append(controls, draftRow, composer, queueWrap, logWrap);
     win.append(style, wrap);
     canvas.appendChild(win);
 
@@ -724,6 +736,18 @@ export default defineToolbarApp({
       }
     };
 
+    function resetTarget() {
+      selectedEl = null;
+      selectedText = undefined;
+      pendingRange = null;
+      clearTargetBtn.hidden = true;
+      draftMeta.textContent =
+        "Target: Whole page (or highlight text / Pick Element)";
+      refreshHighlights();
+    }
+
+    clearTargetBtn.addEventListener("click", resetTarget);
+
     function activateDraftForSelection(
       range: Range,
       text: string,
@@ -733,9 +757,8 @@ export default defineToolbarApp({
       selectedText = text;
       pendingRange = range.cloneRange();
       refreshHighlights();
-      draftMeta.textContent = `Selected text: "${text.slice(0, 70)}${text.length > 70 ? "..." : ""}" (in <${el.tagName.toLowerCase()}>)`;
-      commentInput.hidden = false;
-      addBtn.hidden = false;
+      clearTargetBtn.hidden = false;
+      draftMeta.textContent = `Selected text: "${text.slice(0, 65)}${text.length > 65 ? "..." : ""}" (in <${el.tagName.toLowerCase()}>)`;
       app.toggleState({ state: true });
       commentInput.focus();
     }
@@ -825,9 +848,24 @@ export default defineToolbarApp({
     );
 
     const onClickPage = (e: MouseEvent) => {
-      if (!picking) return;
       const target = e.target as Element | null;
-      if (!target || target.closest("astro-dev-toolbar")) return;
+      if (
+        !target ||
+        target === pill ||
+        diffCard.contains(target) ||
+        target.closest("astro-dev-toolbar")
+      ) {
+        return;
+      }
+
+      if (!picking) {
+        const selText = window.getSelection()?.toString().trim() ?? "";
+        if (!selText) {
+          app.toggleState({ state: false });
+        }
+        return;
+      }
+
       e.preventDefault();
       e.stopPropagation();
       picking = false;
@@ -845,9 +883,8 @@ export default defineToolbarApp({
       selectedText = undefined;
       pendingRange = null;
       refreshHighlights();
+      clearTargetBtn.hidden = false;
       draftMeta.textContent = `Selected <${target.tagName.toLowerCase()}> (${buildSelector(target)})`;
-      commentInput.hidden = false;
-      addBtn.hidden = false;
       commentInput.focus();
     };
 
@@ -860,22 +897,26 @@ export default defineToolbarApp({
     });
 
     addBtn.addEventListener("click", () => {
-      if (!selectedEl || !commentInput.value.trim()) return;
+      if (!commentInput.value.trim()) return;
       const id = crypto.randomUUID();
-      const fullText = (selectedEl.textContent ?? "").trim();
+      const fullText = selectedEl
+        ? (selectedEl.textContent ?? "").trim()
+        : document.title || window.location.pathname;
       // Drop completed items from previous runs when queueing fresh edits
       for (let i = queue.length - 1; i >= 0; i--) {
         if (queue[i].status === "done") queue.splice(i, 1);
       }
       queue.push({
         id,
-        selector: buildSelector(selectedEl),
-        tagName: selectedEl.tagName.toLowerCase(),
+        selector: selectedEl
+          ? buildSelector(selectedEl)
+          : "article, main, body",
+        tagName: selectedEl ? selectedEl.tagName.toLowerCase() : "page",
         selectedText,
         text: fullText.slice(0, 240),
-        context: (selectedEl.parentElement?.textContent ?? "")
-          .trim()
-          .slice(0, 400),
+        context: selectedEl
+          ? (selectedEl.parentElement?.textContent ?? "").trim().slice(0, 400)
+          : "Whole-page commentary",
         route: window.location.pathname,
         comment: commentInput.value.trim(),
         createdAt: new Date().toISOString(),
@@ -886,14 +927,8 @@ export default defineToolbarApp({
         pendingRange = null;
       }
       commentInput.value = "";
-      commentInput.hidden = true;
-      addBtn.hidden = true;
-      selectedEl = null;
-      selectedText = undefined;
-      draftMeta.textContent =
-        "Added to queue. Highlight more text, Pick Element, or Send to AI.";
+      resetTarget();
       queueExpanded = true;
-      refreshHighlights();
       renderQueue();
       listEl.focus();
     });
@@ -910,7 +945,6 @@ export default defineToolbarApp({
       if (
         (e.metaKey || e.ctrlKey) &&
         e.key === "Enter" &&
-        commentInput.hidden &&
         queue.length > 0 &&
         !sendBtn.disabled
       ) {
