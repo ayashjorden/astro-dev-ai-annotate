@@ -425,8 +425,8 @@ export default defineToolbarApp({
     diffActions.style.cssText = "display:flex;align-items:center;gap:6px;";
     const diffDismiss = document.createElement("button");
     diffDismiss.type = "button";
-    diffDismiss.textContent = "✓ Dismiss glow";
-    diffDismiss.title = "Keep edit and remove this glow";
+    diffDismiss.textContent = "✓ Accept";
+    diffDismiss.title = "Accept edit and clear glow";
     diffDismiss.style.cssText = `padding:3px 8px;font-size:11px;border-radius:5px;border:1px solid ${colors.complement};background:#1e293b;color:#f8fafc;cursor:pointer;`;
     const diffRevertBtn = document.createElement("button");
     diffRevertBtn.type = "button";
