@@ -110,7 +110,7 @@ export function buildCommandInvocation(
 
   const presetArgs =
     preset === "agy"
-      ? ["--mode", "accept-edits", "--output-format", "stream-json"]
+      ? ["--mode", "auto", "--output-format", "stream-json"]
       : preset === "claude"
         ? ["--output-format", "stream-json"]
         : [];
@@ -138,7 +138,7 @@ export function buildCommandInvocation(
   return { command, args, stdinPayload: null };
 }
 
-function parseStreamLine(trimmed: string): RelayProgressEvent {
+export function parseStreamLine(trimmed: string): RelayProgressEvent {
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
     if (
@@ -153,6 +153,78 @@ function parseStreamLine(trimmed: string): RelayProgressEvent {
           typeof parsed.timestamp === "number" ? parsed.timestamp : Date.now(),
       };
     }
+
+    // agy --output-format stream-json events
+    if (parsed.event === "init") {
+      return {
+        stage: "thinking",
+        message: "Agent session initialized...",
+        timestamp: Date.now(),
+      };
+    }
+    if (parsed.event === "step_update" && parsed.step_update) {
+      const step = parsed.step_update as Record<string, unknown>;
+      const stepType = String(step.step_type ?? "");
+      const state = String(step.state ?? "");
+      const duration =
+        typeof step.duration_seconds === "number"
+          ? ` (${step.duration_seconds.toFixed(1)}s)`
+          : "";
+      if (stepType === "agent_response" && state === "DONE") {
+        return {
+          stage: "thinking",
+          message: `Thought${duration}`,
+          timestamp: Date.now(),
+        };
+      }
+      if (stepType === "tool") {
+        const toolName = String(step.tool_name ?? "tool");
+        if (state === "ERROR") {
+          return {
+            stage: "error",
+            message: `Tool ${toolName} failed${duration}`,
+            timestamp: Date.now(),
+          };
+        }
+        if (state === "DONE") {
+          return {
+            stage: /read|grep|list|find/i.test(toolName)
+              ? "reading"
+              : "editing",
+            message: `Finished ${toolName}${duration}`,
+            timestamp: Date.now(),
+          };
+        }
+        return {
+          stage: /read|grep|list|find/i.test(toolName) ? "reading" : "editing",
+          message: `Running ${toolName}...`,
+          timestamp: Date.now(),
+        };
+      }
+      if (stepType === "user_input") {
+        return {
+          stage: "thinking",
+          message: "Prompt received by agent...",
+          timestamp: Date.now(),
+        };
+      }
+    }
+    if (parsed.event === "result" && parsed.result) {
+      const res = parsed.result as Record<string, unknown>;
+      const duration =
+        typeof res.duration_seconds === "number"
+          ? ` in ${res.duration_seconds.toFixed(1)}s`
+          : "";
+      const text = typeof res.response === "string" ? res.response.trim() : "";
+      return {
+        stage: res.status === "ERROR" ? "error" : "editing",
+        message: text
+          ? text.slice(0, 200)
+          : `Agent finished${duration} (${String(res.status ?? "DONE")})`,
+        timestamp: Date.now(),
+      };
+    }
+
     if (parsed.type === "thinking" || parsed.subtype === "thinking") {
       return {
         stage: "thinking",

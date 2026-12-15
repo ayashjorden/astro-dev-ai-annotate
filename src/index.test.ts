@@ -187,7 +187,7 @@ describe("astroDevAiAnnotate", () => {
     expect(agyInv.args[0]).toBe("-p");
     expect(agyInv.args[1]).toContain('route "/posts/demo/"');
     expect(agyInv.args).toContain("--mode");
-    expect(agyInv.args).toContain("accept-edits");
+    expect(agyInv.args).toContain("auto");
     expect(agyInv.args).toContain("--output-format");
     expect(agyInv.args).toContain("stream-json");
     expect(agyInv.args).toContain("--model");
