@@ -107,11 +107,36 @@ export default defineToolbarApp({
     const listEl = document.createElement("div");
     listEl.className = "list";
 
+    const logHeader = document.createElement("div");
+    logHeader.className = "row";
+    logHeader.style.justifyContent = "space-between";
+    const logLabel = document.createElement("span");
+    logLabel.className = "meta";
+    logLabel.textContent = "AI Relay Log";
+    const clearLogBtn = document.createElement("button");
+    clearLogBtn.textContent = "Clear Log";
+    clearLogBtn.style.padding = "2px 8px";
+    clearLogBtn.style.fontSize = "11px";
+    logHeader.append(logLabel, clearLogBtn);
+
     const logEl = document.createElement("div");
     logEl.className = "log";
     logEl.textContent = "AI relay idle.";
 
-    wrap.append(controls, draftMeta, commentInput, addBtn, listEl, logEl);
+    clearLogBtn.addEventListener("click", () => {
+      logEl.replaceChildren();
+      logEl.textContent = "AI relay idle.";
+    });
+
+    wrap.append(
+      controls,
+      draftMeta,
+      commentInput,
+      addBtn,
+      listEl,
+      logHeader,
+      logEl
+    );
     win.append(style, wrap);
     canvas.appendChild(win);
 
