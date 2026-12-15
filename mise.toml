@@ -46,3 +46,29 @@ run = "hk check"
 [tasks.fix]
 description = "Auto-fix formatting and lint issues via hk"
 run = "hk fix"
+
+[tasks.release]
+description = "Bump version, tag v<version>, and push to trigger Release workflow"
+usage = 'arg "[version]" default="patch" help="Semver bump (patch|minor|major) or explicit version"'
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+
+if ! git diff --quiet || ! git diff --cached --quiet; then
+  echo "Working tree is not clean. Commit or stash changes first." >&2
+  exit 1
+fi
+
+mise run gen
+mise run lint
+mise run test
+mise run build
+
+pnpm version "${usage_version}" --no-git-tag-version >/dev/null
+VERSION=$(node -p "require('./package.json').version")
+
+git add package.json
+git commit -m "chore: release v${VERSION}" --author="Jordan Bar <ayash.jorden@gmail.com>"
+git tag "v${VERSION}"
+git push origin main "v${VERSION}"
+"""
