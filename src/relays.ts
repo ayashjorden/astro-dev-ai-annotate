@@ -300,6 +300,8 @@ export function commandRelay(options: CommandRelayOptions): RelayAdapter {
           child.kill("SIGTERM");
         }, timeoutMs);
 
+        const MAX_STDOUT_BUFFER_BYTES = 1024 * 1024; // 1 MiB
+        const MAX_STDERR_BUFFER_BYTES = 64 * 1024; // 64 KiB
         let stdoutBuffer = "";
         let stderrText = "";
 
@@ -307,6 +309,9 @@ export function commandRelay(options: CommandRelayOptions): RelayAdapter {
           stdoutBuffer += chunk.toString("utf-8");
           const lines = stdoutBuffer.split(/\r?\n/);
           stdoutBuffer = lines.pop() ?? "";
+          if (stdoutBuffer.length > MAX_STDOUT_BUFFER_BYTES) {
+            stdoutBuffer = stdoutBuffer.slice(-MAX_STDOUT_BUFFER_BYTES);
+          }
           for (const line of lines) {
             const trimmed = line.trim();
             if (!trimmed) continue;
@@ -316,7 +321,12 @@ export function commandRelay(options: CommandRelayOptions): RelayAdapter {
         });
 
         child.stderr?.on("data", (chunk: Buffer) => {
-          stderrText += chunk.toString("utf-8");
+          if (stderrText.length < MAX_STDERR_BUFFER_BYTES) {
+            stderrText += chunk.toString("utf-8");
+            if (stderrText.length > MAX_STDERR_BUFFER_BYTES) {
+              stderrText = stderrText.slice(0, MAX_STDERR_BUFFER_BYTES);
+            }
+          }
         });
 
         child.on("error", (err) => {

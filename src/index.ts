@@ -51,13 +51,15 @@ export default function astroDevAiAnnotate(
 
         projectRoot = fileURLToPath(config.root);
 
+        const inlineConfig = JSON.stringify({
+          endpointPrefix,
+          csrfToken,
+          theme: options.theme,
+        }).replace(/</g, "\\u003c");
+
         injectScript(
           "head-inline",
-          `window.__ASTRO_DEV_AI_ANNOTATE__ = ${JSON.stringify({
-            endpointPrefix,
-            csrfToken,
-            theme: options.theme,
-          })};`
+          `window.__ASTRO_DEV_AI_ANNOTATE__ = ${inlineConfig};`
         );
 
         addDevToolbarApp({

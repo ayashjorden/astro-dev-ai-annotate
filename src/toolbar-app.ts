@@ -772,9 +772,11 @@ export default defineToolbarApp({
 
     async function syncServerStatus() {
       try {
-        const res = await fetch(
-          `${cfg.endpointPrefix}/status?token=${encodeURIComponent(cfg.csrfToken)}`
-        );
+        const res = await fetch(`${cfg.endpointPrefix}/status`, {
+          headers: {
+            "x-annotate-token": cfg.csrfToken,
+          },
+        });
         if (res.ok) {
           const data = (await res.json()) as { revertableIds?: string[] };
           revertableIds = new Set(data.revertableIds ?? []);
