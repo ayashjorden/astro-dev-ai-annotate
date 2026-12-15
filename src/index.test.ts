@@ -1,7 +1,10 @@
 import { EventEmitter } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { describe, expect, it, vi } from "vitest";
-import astroDevAiAnnotate, { mockRelay } from "./index.js";
+import astroDevAiAnnotate, {
+  buildCommandInvocation,
+  mockRelay,
+} from "./index.js";
 import {
   createDevAnnotateMiddleware,
   isLocalOrigin,
@@ -155,5 +158,47 @@ describe("astroDevAiAnnotate", () => {
     await mw(good.req, good.res, vi.fn());
     expect(good.getStatus()).toBe(200);
     expect(good.getBody()).toContain("Mock relay processed 1 annotation(s).");
+  });
+
+  it("builds configurable commandRelay invocations for presets and custom flags", () => {
+    const batch = {
+      projectRoot: "/tmp/site",
+      route: "/posts/demo/",
+      annotations: [
+        {
+          id: "1",
+          selector: "p",
+          tagName: "p",
+          text: "Old text",
+          context: "Old text",
+          route: "/posts/demo/",
+          comment: "Make clearer",
+          createdAt: "2026-12-15T00:00:00Z",
+        },
+      ],
+    };
+
+    const agyInv = buildCommandInvocation(
+      { preset: "agy", args: ["--model", "gemini-2.5-pro"] },
+      batch
+    );
+    expect(agyInv.command).toBe("agy");
+    expect(agyInv.stdinPayload).toBeNull();
+    expect(agyInv.args[0]).toBe("-p");
+    expect(agyInv.args[1]).toContain('route "/posts/demo/"');
+    expect(agyInv.args).toContain("--mode");
+    expect(agyInv.args).toContain("accept-edits");
+    expect(agyInv.args).toContain("--output-format");
+    expect(agyInv.args).toContain("stream-json");
+    expect(agyInv.args).toContain("--model");
+    expect(agyInv.args).toContain("gemini-2.5-pro");
+
+    const customInv = buildCommandInvocation(
+      { command: "my-cli", promptMode: "stdin", args: ["--json"] },
+      batch
+    );
+    expect(customInv.command).toBe("my-cli");
+    expect(customInv.args).toEqual(["--json"]);
+    expect(customInv.stdinPayload).toContain('"Make clearer"');
   });
 });

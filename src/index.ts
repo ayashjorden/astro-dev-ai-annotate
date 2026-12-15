@@ -15,9 +15,12 @@ export type {
   RelayStage,
 } from "./types.js";
 export {
+  buildCommandInvocation,
   commandRelay,
+  defaultFormatPrompt,
   mockRelay,
   webhookRelay,
+  type CommandPreset,
   type CommandRelayOptions,
   type MockRelayOptions,
   type WebhookRelayOptions,
@@ -56,6 +59,7 @@ export default function astroDevAiAnnotate(
         addDevToolbarApp({
           id: "astro-dev-ai-annotate",
           name: "AI Annotate",
+          icon: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="M8 10h4"/><path d="M8 14h6"/><path d="M18 2l.7 2.1L21 4.8l-2.3.7L18 7.6l-.7-2.1L15 4.8l2.3-.7L18 2z" fill="currentColor" stroke="none"/><path d="M13.5 6.5l.45 1.35 1.35.45-1.35.45-.45 1.35-.45-1.35-1.35-.45 1.35-.45.45-1.35z" fill="currentColor" stroke="none"/></svg>`,
           entrypoint: new URL("./toolbar-app.js", import.meta.url),
         });
       },

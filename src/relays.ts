@@ -56,39 +56,165 @@ export function mockRelay(options: MockRelayOptions = {}): RelayAdapter {
   };
 }
 
+export type CommandPreset = "agy" | "claude" | "json-stdin";
+
 export interface CommandRelayOptions {
-  /** Executable to spawn (e.g., "node", "agy", or a custom script). */
-  command: string;
-  /** Optional CLI arguments. */
+  /** Executable to spawn (e.g., "agy", "claude", "node", or a custom script). */
+  command?: string;
+  /** Optional preset that configures default args, prompt delivery, and stream parsing. */
+  preset?: CommandPreset;
+  /** Base switches passed to every invocation (e.g., ["--mode", "accept-edits"]). */
   args?: string[];
+  /** How to pass the payload to the binary ("flag", "positional", or "stdin"). */
+  promptMode?: "flag" | "positional" | "stdin";
+  /** Flag name when promptMode === "flag" (e.g., "-p" or "--print"). */
+  promptFlag?: string;
+  /** Optional custom prompt formatter when promptMode is "flag" or "positional". */
+  formatPrompt?: (batch: AnnotationBatch) => string;
   /** Working directory (defaults to batch.projectRoot). */
   cwd?: string;
   /** Process timeout in milliseconds (defaults to 120_000). */
   timeoutMs?: number;
 }
 
+export function defaultFormatPrompt(batch: AnnotationBatch): string {
+  const annotationsText = batch.annotations
+    .map(
+      (a, idx) =>
+        `${idx + 1}. Selector: ${a.selector}\n   Tag: <${a.tagName}>\n   Text: ${JSON.stringify(a.text)}\n   Context: ${JSON.stringify(a.context)}\n   Requested edit: ${a.comment}`
+    )
+    .join("\n\n");
+
+  return [
+    `You are editing an Astro project in ${batch.projectRoot}.`,
+    `The user annotated route "${batch.route}" in the local Dev Toolbar.`,
+    `Locate the matching source/content file under src/content/ (only edit files under src/content/), apply the requested edits cleanly, and preserve frontmatter and formatting.`,
+    ``,
+    `Annotations:`,
+    annotationsText,
+  ].join("\n");
+}
+
+export function buildCommandInvocation(
+  options: CommandRelayOptions,
+  batch: AnnotationBatch
+): { command: string; args: string[]; stdinPayload: string | null } {
+  const preset = options.preset;
+  const command =
+    options.command ??
+    (preset === "agy" ? "agy" : preset === "claude" ? "claude" : "");
+
+  if (!command) {
+    throw new Error("commandRelay requires `command` or a CLI `preset`.");
+  }
+
+  const presetArgs =
+    preset === "agy"
+      ? ["--mode", "accept-edits", "--output-format", "stream-json"]
+      : preset === "claude"
+        ? ["--output-format", "stream-json"]
+        : [];
+
+  const promptMode =
+    options.promptMode ??
+    (preset === "agy" || preset === "claude" ? "flag" : "stdin");
+  const promptFlag = options.promptFlag ?? "-p";
+  const baseArgs = [...presetArgs, ...(options.args ?? [])];
+
+  if (promptMode === "stdin") {
+    return {
+      command,
+      args: baseArgs,
+      stdinPayload: JSON.stringify(batch),
+    };
+  }
+
+  const prompt = (options.formatPrompt ?? defaultFormatPrompt)(batch);
+  const args =
+    promptMode === "flag"
+      ? [promptFlag, prompt, ...baseArgs]
+      : [...baseArgs, prompt];
+
+  return { command, args, stdinPayload: null };
+}
+
+function parseStreamLine(trimmed: string): RelayProgressEvent {
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (
+      typeof parsed.stage === "string" &&
+      typeof parsed.message === "string"
+    ) {
+      return {
+        stage: parsed.stage as RelayProgressEvent["stage"],
+        message: parsed.message,
+        file: typeof parsed.file === "string" ? parsed.file : undefined,
+        timestamp:
+          typeof parsed.timestamp === "number" ? parsed.timestamp : Date.now(),
+      };
+    }
+    if (parsed.type === "thinking" || parsed.subtype === "thinking") {
+      return {
+        stage: "thinking",
+        message: typeof parsed.text === "string" ? parsed.text : "Thinking...",
+        timestamp: Date.now(),
+      };
+    }
+    if (parsed.type === "tool_use" || typeof parsed.tool_name === "string") {
+      const name = String(parsed.tool_name ?? parsed.name ?? "tool");
+      const stage = /read|grep|list|find/i.test(name) ? "reading" : "editing";
+      return {
+        stage,
+        message: `Running ${name}...`,
+        timestamp: Date.now(),
+      };
+    }
+    if (parsed.type === "result" && parsed.result) {
+      return {
+        stage: "editing",
+        message: String(parsed.result).slice(0, 200),
+        timestamp: Date.now(),
+      };
+    }
+  } catch {
+    // Plain-text stdout line
+  }
+  return {
+    stage: "editing",
+    message: trimmed.slice(0, 200),
+    timestamp: Date.now(),
+  };
+}
+
 /**
- * Relay annotations to a local CLI agent via stdin JSON and stream NDJSON/text progress lines.
+ * Relay annotations to a local CLI binary/script with configurable switches, presets, and live progress streaming.
  */
 export function commandRelay(options: CommandRelayOptions): RelayAdapter {
-  const { command, args = [], cwd, timeoutMs = 120_000 } = options;
+  const { cwd, timeoutMs = 120_000 } = options;
+  const label = options.command ?? options.preset ?? "command";
 
   return {
-    name: `command:${command}`,
+    name: `command:${label}`,
     run(
       batch: AnnotationBatch,
       emit: (event: RelayProgressEvent) => void
     ): Promise<RelayResult> {
       return new Promise((resolve) => {
+        const invocation = buildCommandInvocation(options, batch);
+
         emit({
           stage: "thinking",
-          message: `Launching ${command}...`,
+          message: `Launching ${invocation.command}...`,
           timestamp: Date.now(),
         });
 
-        const child = spawn(command, args, {
+        const child = spawn(invocation.command, invocation.args, {
           cwd: cwd ?? batch.projectRoot,
-          stdio: ["pipe", "pipe", "pipe"],
+          stdio: [
+            invocation.stdinPayload !== null ? "pipe" : "ignore",
+            "pipe",
+            "pipe",
+          ],
         });
 
         const timer = setTimeout(() => {
@@ -98,42 +224,24 @@ export function commandRelay(options: CommandRelayOptions): RelayAdapter {
         let stdoutBuffer = "";
         let stderrText = "";
 
-        child.stdout.on("data", (chunk: Buffer) => {
+        child.stdout?.on("data", (chunk: Buffer) => {
           stdoutBuffer += chunk.toString("utf-8");
           const lines = stdoutBuffer.split(/\r?\n/);
           stdoutBuffer = lines.pop() ?? "";
           for (const line of lines) {
             const trimmed = line.trim();
             if (!trimmed) continue;
-            try {
-              const parsed = JSON.parse(trimmed) as Partial<RelayProgressEvent>;
-              if (parsed.stage && parsed.message) {
-                emit({
-                  stage: parsed.stage,
-                  message: parsed.message,
-                  file: parsed.file,
-                  timestamp: parsed.timestamp ?? Date.now(),
-                });
-                continue;
-              }
-            } catch {
-              // Plain-text stdout line
-            }
-            emit({
-              stage: "editing",
-              message: trimmed,
-              timestamp: Date.now(),
-            });
+            emit(parseStreamLine(trimmed));
           }
         });
 
-        child.stderr.on("data", (chunk: Buffer) => {
+        child.stderr?.on("data", (chunk: Buffer) => {
           stderrText += chunk.toString("utf-8");
         });
 
         child.on("error", (err) => {
           clearTimeout(timer);
-          const message = `Failed to run ${command}: ${err.message}`;
+          const message = `Failed to run ${invocation.command}: ${err.message}`;
           emit({ stage: "error", message, timestamp: Date.now() });
           resolve({ ok: false, summary: message, error: err.message });
         });
@@ -141,18 +249,20 @@ export function commandRelay(options: CommandRelayOptions): RelayAdapter {
         child.on("close", (code) => {
           clearTimeout(timer);
           if (code === 0) {
-            const summary = `${command} completed ${batch.annotations.length} annotation(s).`;
+            const summary = `${invocation.command} completed ${batch.annotations.length} annotation(s).`;
             emit({ stage: "done", message: summary, timestamp: Date.now() });
             resolve({ ok: true, summary });
           } else {
-            const message = `${command} exited with code ${code ?? "null"}${stderrText ? `: ${stderrText.trim()}` : ""}`;
+            const message = `${invocation.command} exited with code ${code ?? "null"}${stderrText ? `: ${stderrText.trim()}` : ""}`;
             emit({ stage: "error", message, timestamp: Date.now() });
             resolve({ ok: false, summary: message, error: message });
           }
         });
 
-        child.stdin.write(JSON.stringify(batch));
-        child.stdin.end();
+        if (invocation.stdinPayload !== null && child.stdin) {
+          child.stdin.write(invocation.stdinPayload);
+          child.stdin.end();
+        }
       });
     },
   };
