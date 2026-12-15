@@ -281,6 +281,13 @@ export default defineToolbarApp({
 
     const controls = document.createElement("div");
     controls.className = "row";
+    controls.style.justifyContent = "space-between";
+    const mainControls = document.createElement("div");
+    mainControls.className = "row";
+    const dockControls = document.createElement("div");
+    dockControls.className = "row";
+    dockControls.style.gap = "4px";
+
     const pickBtn = document.createElement("button");
     pickBtn.textContent = "Pick Element";
     const sendIcon = document.createElement("span");
@@ -296,7 +303,57 @@ export default defineToolbarApp({
     doneReviewBtn.className = "done";
     doneReviewBtn.textContent = "Done Reviewing";
     doneReviewBtn.hidden = true;
-    controls.append(pickBtn, sendBtn, doneReviewBtn);
+    mainControls.append(pickBtn, sendBtn, doneReviewBtn);
+
+    type DockMode = "bottom" | "left" | "right";
+    const DOCK_KEY = "astro-dev-ai-annotate:dock";
+    let dockMode: DockMode = "bottom";
+    try {
+      const saved = localStorage.getItem(DOCK_KEY);
+      if (saved === "left" || saved === "right" || saved === "bottom") {
+        dockMode = saved;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+
+    function makeDockBtn(mode: DockMode, title: string, svg: string) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "icon-only ghost";
+      btn.style.padding = "4px";
+      btn.title = title;
+      btn.setAttribute("aria-label", title);
+      btn.innerHTML = svg;
+      btn.addEventListener("click", () => {
+        dockMode = mode;
+        try {
+          localStorage.setItem(DOCK_KEY, mode);
+        } catch {
+          // Ignore storage errors
+        }
+        applyDockLayout(true);
+      });
+      return btn;
+    }
+
+    const dockLeftBtn = makeDockBtn(
+      "left",
+      "Dock left",
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>`
+    );
+    const dockBottomBtn = makeDockBtn(
+      "bottom",
+      "Dock bottom",
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 15h18"/></svg>`
+    );
+    const dockRightBtn = makeDockBtn(
+      "right",
+      "Dock right",
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></svg>`
+    );
+    dockControls.append(dockLeftBtn, dockBottomBtn, dockRightBtn);
+    controls.append(mainControls, dockControls);
 
     const draftRow = document.createElement("div");
     draftRow.className = "row";
@@ -411,6 +468,59 @@ export default defineToolbarApp({
     wrap.append(controls, draftRow, composer, queueWrap, logWrap);
     win.append(style, wrap);
     canvas.appendChild(win);
+
+    function applyDockLayout(isOpen: boolean) {
+      dockLeftBtn.style.color = dockMode === "left" ? colors.accent : "";
+      dockBottomBtn.style.color = dockMode === "bottom" ? colors.accent : "";
+      dockRightBtn.style.color = dockMode === "right" ? colors.accent : "";
+
+      if (!isOpen || dockMode === "bottom") {
+        win.style.position = "";
+        win.style.top = "";
+        win.style.bottom = "";
+        win.style.left = "";
+        win.style.right = "";
+        win.style.width = "";
+        win.style.maxWidth = "";
+        win.style.height = "";
+        win.style.maxHeight = "";
+        win.style.transform = "";
+        win.style.zIndex = "";
+        document.body.style.paddingLeft = "";
+        document.body.style.paddingRight = "";
+        return;
+      }
+
+      const paneWidth = 340;
+      win.style.position = "fixed";
+      win.style.top = "0";
+      win.style.bottom = "0";
+      win.style.width = `${paneWidth}px`;
+      win.style.maxWidth = "90vw";
+      win.style.height = "100vh";
+      win.style.maxHeight = "100vh";
+      win.style.transform = "none";
+      win.style.zIndex = "2147483645";
+      if (dockMode === "left") {
+        win.style.left = "0";
+        win.style.right = "auto";
+        if (window.innerWidth >= 900) {
+          document.body.style.paddingLeft = `${paneWidth}px`;
+          document.body.style.paddingRight = "";
+        }
+      } else {
+        win.style.right = "0";
+        win.style.left = "auto";
+        if (window.innerWidth >= 900) {
+          document.body.style.paddingRight = `${paneWidth}px`;
+          document.body.style.paddingLeft = "";
+        }
+      }
+    }
+
+    app.onToggled(({ state }) => {
+      applyDockLayout(state);
+    });
 
     // Floating Glean/Medium-style Annotate pill near text selection
     const pill = document.createElement("button");
@@ -860,7 +970,7 @@ export default defineToolbarApp({
 
       if (!picking) {
         const selText = window.getSelection()?.toString().trim() ?? "";
-        if (!selText) {
+        if (!selText && dockMode === "bottom") {
           app.toggleState({ state: false });
         }
         return;
@@ -869,6 +979,8 @@ export default defineToolbarApp({
       e.preventDefault();
       e.stopPropagation();
       picking = false;
+      win.style.opacity = "";
+      win.style.pointerEvents = "";
       clearHoverOutline();
       pickBtn.textContent = "Pick Element";
 
@@ -893,6 +1005,8 @@ export default defineToolbarApp({
     pickBtn.addEventListener("click", () => {
       picking = !picking;
       if (!picking) clearHoverOutline();
+      win.style.opacity = picking ? "0.18" : "";
+      win.style.pointerEvents = picking ? "none" : "";
       pickBtn.textContent = picking ? "Click Page Element..." : "Pick Element";
     });
 
