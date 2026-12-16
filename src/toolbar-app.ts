@@ -556,8 +556,11 @@ export default defineToolbarApp({
       logToggleStatus.textContent = "AI Relay Log · idle";
     });
 
-    // Clicking outside the annotation queue collapses it
-    win.addEventListener("mousedown", (e) => {
+    // Clicking outside the annotation queue collapses it. Use `click` (not
+    // `mousedown`) so the layout shift happens after the click completes;
+    // collapsing on mousedown moved the Send button out from under the pointer
+    // and swallowed the click.
+    win.addEventListener("click", (e) => {
       if (queue.length === 0 || !queueExpanded) return;
       const target = e.target as Node | null;
       if (target && !queueWrap.contains(target) && target !== addBtn) {

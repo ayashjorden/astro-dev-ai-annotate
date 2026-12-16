@@ -1,7 +1,7 @@
 {
   "name": "astro-dev-ai-annotate",
   "version": "0.1.0",
-  "description": "Zero-prod-footprint Astro Dev Toolbar integration for inline page annotations and live zero-step AI relay edits.",
+  "description": "Review AI edits to your Astro blog's prose on the page: select text, send it to your own agent, then see edits glow, compare the Original, and revert per change.",
   "type": "module",
   "license": "AGPL-3.0-only",
   "keywords": [
@@ -11,7 +11,9 @@
     "dev-toolbar",
     "ai",
     "annotations",
-    "hmr"
+    "markdown",
+    "content-editing",
+    "ai-agent"
   ],
   "author": "Jordan Bar <ayash.jorden@gmail.com>",
   "repository": {
