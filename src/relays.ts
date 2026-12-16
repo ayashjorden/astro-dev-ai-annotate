@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { stripMarkdownForMatch } from "./changes.js";
 import { resolveSafeProjectPath } from "./server.js";
 import type {
   AnnotationBatch,
@@ -550,6 +551,10 @@ export interface OpenAiRelayOptions {
   allowedPaths?: string[];
   /** Request timeout in milliseconds (defaults to 120_000). */
   timeoutMs?: number;
+  /** Maximum number of files sent to the model per request (defaults to 3). */
+  maxFiles?: number;
+  /** Maximum total bytes of file content sent per request (defaults to 64_000). */
+  maxBytes?: number;
   /** Custom `fetch` implementation for testing. */
   fetchImpl?: typeof fetch;
 }
@@ -647,6 +652,74 @@ async function collectAllowedFiles(
   }
 }
 
+/**
+ * Pick the few files that plausibly back the annotated page instead of sending
+ * every file under `allowedPaths` to a remote model.
+ *
+ * Score: +100 for the `sourceFile` hint (Astro dev attribute), +50 when the file
+ * contains the annotated text (markdown-stripped), +20 when the file name matches
+ * the route's last segment. Files with no signal are never sent.
+ */
+export function selectRelevantFiles(
+  candidates: Map<string, string>,
+  batch: AnnotationBatch,
+  limits: { maxFiles: number; maxBytes: number }
+): Map<string, string> {
+  const slug = batch.route.split("/").filter(Boolean).pop()?.toLowerCase();
+  const projectRoot = path.resolve(batch.projectRoot);
+  const hinted = new Set<string>();
+  const snippets: string[] = [];
+  for (const a of batch.annotations) {
+    if (a.sourceFile) {
+      const abs = path.resolve(projectRoot, a.sourceFile);
+      if (abs.startsWith(projectRoot + path.sep)) {
+        hinted.add(path.relative(projectRoot, abs).split(path.sep).join("/"));
+      }
+    }
+    const raw = a.selectedText ?? (a.tagName === "page" ? "" : a.text);
+    const snippet = stripMarkdownForMatch(raw).slice(0, 80);
+    if (snippet.length >= 8) snippets.push(snippet);
+  }
+
+  const scored: Array<{ rel: string; content: string; score: number }> = [];
+  for (const [rel, content] of candidates) {
+    let score = 0;
+    if (hinted.has(rel)) score += 100;
+    if (snippets.length > 0) {
+      const haystack = stripMarkdownForMatch(content);
+      if (snippets.some((s) => haystack.includes(s))) score += 50;
+    }
+    if (slug) {
+      const base = path.basename(rel, path.extname(rel)).toLowerCase();
+      if (base === slug) score += 20;
+    }
+    if (score > 0) scored.push({ rel, content, score });
+  }
+  scored.sort((a, b) => b.score - a.score || a.rel.localeCompare(b.rel));
+
+  const out = new Map<string, string>();
+  let bytes = 0;
+  for (const entry of scored) {
+    if (out.size >= limits.maxFiles) break;
+    const size = Buffer.byteLength(entry.content, "utf-8");
+    if (bytes + size > limits.maxBytes) continue;
+    out.set(entry.rel, entry.content);
+    bytes += size;
+  }
+  return out;
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+  let count = 0;
+  let from = 0;
+  for (;;) {
+    const idx = haystack.indexOf(needle, from);
+    if (idx === -1) return count;
+    count++;
+    from = idx + needle.length;
+  }
+}
+
 function stripJsonCodeFence(raw: string): string {
   const trimmed = raw.trim();
   const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
@@ -664,6 +737,8 @@ export function openAiRelay(options: OpenAiRelayOptions): RelayAdapter {
   );
   const allowedPaths = options.allowedPaths ?? ["src/content"];
   const timeoutMs = options.timeoutMs ?? 120_000;
+  const maxFiles = options.maxFiles ?? 3;
+  const maxBytes = options.maxBytes ?? 64_000;
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
 
   return {
@@ -726,17 +801,32 @@ export function openAiRelay(options: OpenAiRelayOptions): RelayAdapter {
         );
       }
 
-      const filesSection = Array.from(candidateFiles.entries())
+      const contextFiles = selectRelevantFiles(candidateFiles, batch, {
+        maxFiles,
+        maxBytes,
+      });
+      if (contextFiles.size === 0) {
+        return fail(
+          `Could not identify which source file backs ${batch.route} (or it exceeds maxBytes=${maxBytes}). Nothing was sent to the model.`
+        );
+      }
+      emit({
+        stage: "reading",
+        message: `Sending ${contextFiles.size} file(s) to the model: ${Array.from(contextFiles.keys()).join(", ")}`,
+        timestamp: Date.now(),
+      });
+
+      const filesSection = Array.from(contextFiles.entries())
         .map(([rel, content]) => `--- FILE: ${rel} ---\n${content}`)
         .join("\n\n");
 
       const systemPrompt = [
         "You are an expert Astro content editor.",
         "Apply the requested annotations using minimal, exact targeted edits.",
-        `You may ONLY edit files inside: ${allowedPaths.join(", ")}.`,
+        `You may ONLY edit the files listed below (inside: ${allowedPaths.join(", ")}).`,
         "Respond with a JSON object matching this exact schema:",
         '{ "summary": "brief summary", "edits": [{ "file": "relative/path", "target": "exact existing substring", "replacement": "new substring" }] }',
-        "Each `target` must be an exact, non-empty substring present in the corresponding file.",
+        "Each `target` must be an exact, non-empty substring that appears EXACTLY ONCE in the corresponding file; include enough surrounding text to make it unique.",
       ].join("\n");
 
       const userPrompt = [
@@ -852,8 +942,24 @@ export function openAiRelay(options: OpenAiRelayOptions): RelayAdapter {
           }
         }
 
-        if (!currentContent.includes(edit.target)) {
+        const relEdit = path
+          .relative(batch.projectRoot, safePath)
+          .split(path.sep)
+          .join("/");
+        if (!contextFiles.has(relEdit)) {
+          return fail(
+            `Rejected edit to ${edit.file}: it was not one of the files sent to the model.`
+          );
+        }
+
+        const matches = countOccurrences(currentContent, edit.target);
+        if (matches === 0) {
           return fail(`Target text not found in ${edit.file}.`);
+        }
+        if (matches > 1) {
+          return fail(
+            `Target text is ambiguous in ${edit.file} (${matches} matches); refusing to guess.`
+          );
         }
 
         const updated = currentContent.replace(

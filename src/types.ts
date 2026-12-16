@@ -5,6 +5,8 @@ export interface AnnotationItem {
   selector: string;
   tagName: string;
   selectedText?: string;
+  /** Absolute or project-relative source file from Astro's `data-astro-source-file` dev attribute (hint only). */
+  sourceFile?: string;
   text: string;
   context: string;
   route: string;

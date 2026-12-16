@@ -1274,6 +1274,10 @@ export default defineToolbarApp({
           : "article, main, body",
         tagName: selectedEl ? selectedEl.tagName.toLowerCase() : "page",
         selectedText,
+        sourceFile:
+          selectedEl
+            ?.closest("[data-astro-source-file]")
+            ?.getAttribute("data-astro-source-file") ?? undefined,
         text: fullText.slice(0, 240),
         context: selectedEl
           ? (selectedEl.parentElement?.textContent ?? "").trim().slice(0, 400)

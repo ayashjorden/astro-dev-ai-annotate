@@ -355,6 +355,7 @@ describe("openAiRelay", () => {
     expect(events).toEqual([
       "thinking",
       "reading",
+      "reading",
       "editing",
       "editing",
       "done",
@@ -374,7 +375,11 @@ describe("openAiRelay", () => {
     const pagesDir = path.join(tmpDir, "src", "pages");
     await fs.mkdir(contentDir, { recursive: true });
     await fs.mkdir(pagesDir, { recursive: true });
-    await fs.writeFile(path.join(contentDir, "post.md"), "Content\n", "utf-8");
+    await fs.writeFile(
+      path.join(contentDir, "post.md"),
+      "Welcome home heading\n",
+      "utf-8"
+    );
     const pagePath = path.join(pagesDir, "index.astro");
     await fs.writeFile(pagePath, "<h1>Home</h1>\n", "utf-8");
 
@@ -415,8 +420,8 @@ describe("openAiRelay", () => {
           id: "a1",
           selector: "h1",
           tagName: "h1",
-          text: "Home",
-          context: "Home",
+          text: "Welcome home heading",
+          context: "Welcome home heading",
           route: "/",
           comment: "Change heading",
           createdAt: "2026-12-15T00:00:00Z",
@@ -503,6 +508,138 @@ describe("openAiRelay", () => {
     expect(res.error).toContain("Target text not found");
     expect(events).toContain("error");
     expect(await fs.readFile(postPath, "utf-8")).toBe("Actual file text\n");
+
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("sends only relevant files, never the whole content tree", async () => {
+    const tmpDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "annotate-openai-scope-")
+    );
+    const contentDir = path.join(tmpDir, "src", "content");
+    await fs.mkdir(contentDir, { recursive: true });
+    await fs.writeFile(
+      path.join(contentDir, "alpha.md"),
+      "Alpha secret-one body text here.\n"
+    );
+    await fs.writeFile(
+      path.join(contentDir, "beta.md"),
+      "Beta secret-two body text here.\n"
+    );
+
+    const fetchMock = vi.fn<typeof fetch>(
+      async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ edits: [] }) } }],
+          }),
+          { status: 200 }
+        )
+    );
+    const relay = openAiRelay({
+      model: "m",
+      apiKey: "k",
+      fetchImpl: fetchMock,
+    });
+    const base = {
+      id: "a1",
+      selector: "p",
+      tagName: "p",
+      text: "Alpha secret-one body text here.",
+      context: "",
+      route: "/alpha/",
+      comment: "x",
+      createdAt: "2026-12-15T00:00:00Z",
+    };
+    await relay.run(
+      { projectRoot: tmpDir, route: "/alpha/", annotations: [base] },
+      vi.fn()
+    );
+    const body = String(fetchMock.mock.calls[0][1]?.body);
+    expect(body).toContain("src/content/alpha.md");
+    expect(body).not.toContain("secret-two");
+
+    // Nothing identifiable => nothing is sent at all.
+    fetchMock.mockClear();
+    const none = await relay.run(
+      {
+        projectRoot: tmpDir,
+        route: "/zzz/",
+        annotations: [
+          { ...base, text: "Totally unrelated words", route: "/zzz/" },
+        ],
+      },
+      vi.fn()
+    );
+    expect(none.ok).toBe(false);
+    expect(none.error).toContain("Nothing was sent");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("refuses ambiguous (multi-match) targets and unsent files", async () => {
+    const tmpDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "annotate-openai-ambig-")
+    );
+    const contentDir = path.join(tmpDir, "src", "content");
+    await fs.mkdir(contentDir, { recursive: true });
+    const postPath = path.join(contentDir, "post.md");
+    await fs.writeFile(postPath, "Repeat line. Repeat line.\n");
+    await fs.writeFile(path.join(contentDir, "other.md"), "Repeat line.\n");
+
+    const relayFor = (edit: object) =>
+      openAiRelay({
+        model: "m",
+        apiKey: "k",
+        fetchImpl: vi.fn<typeof fetch>(
+          async () =>
+            new Response(
+              JSON.stringify({
+                choices: [
+                  { message: { content: JSON.stringify({ edits: [edit] }) } },
+                ],
+              }),
+              { status: 200 }
+            )
+        ),
+      });
+    const batch = {
+      projectRoot: tmpDir,
+      route: "/post/",
+      annotations: [
+        {
+          id: "a1",
+          selector: "p",
+          tagName: "p",
+          sourceFile: "src/content/post.md",
+          text: "Repeat line. Repeat line.",
+          context: "",
+          route: "/post/",
+          comment: "x",
+          createdAt: "2026-12-15T00:00:00Z",
+        },
+      ],
+    };
+
+    const ambiguous = await relayFor({
+      file: "src/content/post.md",
+      target: "Repeat line.",
+      replacement: "Once.",
+    }).run(batch, vi.fn());
+    expect(ambiguous.ok).toBe(false);
+    expect(ambiguous.error).toContain("ambiguous");
+    expect(await fs.readFile(postPath, "utf-8")).toBe(
+      "Repeat line. Repeat line.\n"
+    );
+
+    const unsent = await relayFor({
+      file: "src/content/other.md",
+      target: "Repeat line.",
+      replacement: "Once.",
+    }).run(batch, vi.fn());
+    expect(unsent.ok).toBe(false);
+    expect(unsent.error).toContain("not one of the files sent");
 
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
