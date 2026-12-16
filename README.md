@@ -1,15 +1,31 @@
 # astro-dev-ai-annotate
 
-Zero-production-footprint Astro Dev Toolbar integration for inline page annotations and live zero-step AI relay edits during `astro dev`.
+**Review AI edits to your Astro blog's prose right on the page: see what changed, compare it with the original, and accept or revert each change.**
+
+Highlight a sentence in your running `astro dev` site, say what you want ("tighten this", "rephrase"), and let your own coding agent edit the Markdown. When HMR reloads, the passages the agent changed are **highlighted with a soft glow**, hovering shows the **Original** next to them, and every change has a one-click **revert**.
 
 ![astro-dev-ai-annotate demo](docs/demo.gif)
 
-## Features
+## Why this exists (the key differentiator)
 
-- **Dev-only by design:** Registers `addDevToolbarApp` and Vite middleware only when `command === "dev"`—`astro build` emits zero client JS or endpoints.
-- **Inline element picker & queue:** Pick any element on `localhost`, attach an edit note, and queue multiple annotations before sending in one click.
-- **Live AI relay stream:** Streams real-time `thinking` / `reading` / `editing` / `done` / `error` progress back to the Dev Toolbar via SSE.
-- **Pluggable `RelayAdapter`:** Ships with `commandRelay`, `openAiRelay`, `webhookRelay`, and `mockRelay`, or bring your own `{ name, run(batch, emit) }`.
+Plenty of tools turn "click an element, leave a note" into an agent prompt. This one is about **what happens after the agent edits your content**:
+
+1. **Prose-first.** It targets `.md` / `.mdx` content: select the exact sentence you mean, not just a DOM node.
+2. **An in-page review loop.** Changed passages are highlighted right after HMR, hovering shows the Original, and you can accept or revert each change individually, as a hunk, not a whole-file `git checkout`.
+3. **Bring your own agent.** Run a local CLI (`agy`, `claude`, any script), a webhook, or an OpenAI-compatible API. No React, no hosted service, no account.
+4. **Dev-only.** Nothing is added to `astro build` output.
+
+### How it compares
+
+| Tool                                                                               | Closest to                                                | How this differs                                                                                              |
+| ---------------------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| [`@sudodevstudio/astro-ai`](https://github.com/SudoDevStudio/astro-ai)             | Dev-toolbar integration that runs local Claude/Codex CLIs | **Selected-text prose edits + per-change review/revert** (vs. their CMS-entry mapping and Vite-error fixing). |
+| [`astro-agent-annotate`](https://github.com/robertvanhoesel/astro-agent-annotate)  | Alt+Click, add a note, copy to clipboard                  | **Runs the agent directly and reviews edits on the page** (vs. copying `file:line:col` to clipboard).         |
+| [`astro-visual-editor`](https://github.com/OpaceDigitalAgency/astro-visual-editor) | Batch queue and review for Markdown/JSON/YAML, no AI      | **Reviews AI-written edits after HMR** (vs. manual pre-write review without AI).                              |
+| [agentation](https://github.com/benjitaylor/agentation) / Stagewise                | Generic annotate-to-agent                                 | **Astro-native and agent-agnostic, zero React** (vs. React-coupled or tied to a specific IDE).                |
+| Antigravity / Cursor browser comments                                              | Pinned comments sent to an agent                          | **Works with any agent in any browser** (vs. locked into one editor's built-in browser).                      |
+
+If you want pixel-level UI editing of components, those tools are a better fit. If you write in Markdown and want a tight "ask, see the diff on the page, keep or undo" loop, this is for you.
 
 ## Install
 
@@ -17,7 +33,15 @@ Zero-production-footprint Astro Dev Toolbar integration for inline page annotati
 pnpm add -D astro-dev-ai-annotate
 ```
 
-## Astro Usage
+Compatibility:
+
+| Requirement | Supported                                                                                                                             |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Astro       | `^5 \|\| ^6 \|\| ^7` (peer range; the test suite builds against Astro 7)                                                              |
+| Node        | A version supported by your Astro                                                                                                     |
+| Agents      | `agy` and `claude` presets (stream parsing verified against recorded transcripts), any custom command/webhook, OpenAI-compatible APIs |
+
+## Quick start
 
 ```ts
 // astro.config.ts
@@ -27,52 +51,93 @@ import astroDevAiAnnotate, { commandRelay } from "astro-dev-ai-annotate";
 export default defineConfig({
   integrations: [
     astroDevAiAnnotate({
-      relay: commandRelay({
-        command: "node",
-        args: ["./scripts/my-ai-editor.mjs"],
-      }),
+      relay: commandRelay({ preset: "agy" }), // or "claude"
     }),
   ],
 });
 ```
 
-### Direct OpenAI-Compatible Relay (`openAiRelay`)
+Run `astro dev`, open the Dev Toolbar, click **AI Annotate**, select some text, describe the edit, and send.
 
-Use `openAiRelay` to send annotations directly to an OpenAI-compatible Chat Completions endpoint without spawning a local CLI:
+### CLI presets
 
 ```ts
-// astro.config.ts
-import { defineConfig } from "astro/config";
-import astroDevAiAnnotate, { openAiRelay } from "astro-dev-ai-annotate";
+commandRelay({ preset: "claude" }); // claude -p <prompt> --output-format stream-json --verbose --permission-mode acceptEdits
+commandRelay({ preset: "agy" }); // agy -p <prompt> --mode auto --output-format stream-json
+```
 
-export default defineConfig({
-  integrations: [
-    astroDevAiAnnotate({
-      relay: openAiRelay({
-        model: "gpt-4o-mini",
-        // baseUrl: "https://api.openai.com/v1", // or any OpenAI-compatible endpoint
-        // apiKey: process.env.OPENAI_API_KEY,   // or getToken: async () => await getOAuthToken()
-        // allowedPaths: ["src/content"],        // sandboxed via resolveSafeProjectPath
-        // timeoutMs: 120_000,
-      }),
-    }),
-  ],
+Presets configure the binary, flags, and stream parsing so tool calls show up as readable progress in the relay log. Append extra switches with `args` (for example `args: ["--model", "..."]`), or point at your own script with `command` and `args`.
+
+**Shared machine?** Use `env` to run the CLI under your own profile instead of whoever is logged in:
+
+```ts
+import os from "node:os";
+import path from "node:path";
+
+commandRelay({
+  preset: "claude",
+  env: { CLAUDE_CONFIG_DIR: path.join(os.homedir(), ".claude-blog") },
 });
 ```
 
-`openAiRelay` scans files under `allowedPaths` (default `["src/content"]`), requests targeted `{ file, target, replacement }` edits from the model, enforces `resolveSafeProjectPath` + `allowedPaths` before any write, and streams `thinking` / `reading` / `editing` / `done` progress events.
+### Direct OpenAI-compatible relay
 
-## Security Model
+```ts
+import astroDevAiAnnotate, { openAiRelay } from "astro-dev-ai-annotate";
 
-- **Loopback + Origin check:** Dev middleware rejects non-loopback `Host` and non-localhost `Origin` headers with `403`.
-- **Per-session CSRF token:** A random 24-byte token is generated on `astro dev` startup and required on both `/__astro_ai_annotate/submit` and `/__astro_ai_annotate/events`.
-- **Safe path helper:** `resolveSafeProjectPath` prevents `..` traversal outside `projectRoot`.
-- **Escaped UI:** Shadow DOM toolbar components render all annotation text via `textContent`.
+astroDevAiAnnotate({
+  relay: openAiRelay({
+    model: "gpt-4o-mini",
+    // baseUrl: "https://api.openai.com/v1", // any OpenAI-compatible endpoint
+    // apiKey: process.env.OPENAI_API_KEY,   // or getToken: async () => token
+    // allowedPaths: ["src/content"],
+    // maxFiles: 3, maxBytes: 64_000,
+  }),
+});
+```
 
-## AI Agent Skill
+What gets sent to the model is deliberately small: only the few files that match the annotated text, route, or Astro's `data-astro-source-file` hint (at most `maxFiles` files and `maxBytes` bytes). If nothing can be identified, **nothing is sent**. Edits must be exact, unique `{ file, target, replacement }` substitutions in a file that was actually sent; ambiguous or out-of-sandbox edits are rejected.
 
-Ships an AI setup skill at [`.agents/skills/dev-annotate-setup/SKILL.md`](.agents/skills/dev-annotate-setup/SKILL.md).
+### Other relays
 
-## License
+- `webhookRelay({ url })`: POST the annotation batch to a local HTTP agent.
+- `mockRelay()`: dry run for trying the UI without calling an LLM.
+- Custom: any `{ name, run(batch, emit) }` object.
 
-[AGPL-3.0-only](LICENSE) — Copyright (C) 2026 Jordan Bar. See [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
+## The review loop
+
+- **Change highlighting:** passages the AI edited get a glowing highlight after HMR (colors derive from your site's theme; override with the `theme` option).
+- **Original:** hover a highlighted passage to see the text as it was before the AI edit.
+- **Accept / revert:** accept clears the highlight; revert restores that single change. Reverting is refused (with a conflict message) if you hand-edited the same lines since.
+- **Queue:** several annotations, plus optional whole-page comments, can be sent in one batch. Each row shows queued, in-progress, or done.
+- **Docking:** drag the panel out of the way, or dock it to the left, right, or bottom so it never covers what you are reviewing.
+- **Shortcuts:** Cmd/Ctrl+Enter saves an annotation while typing, and sends the queue when focus is on the queue.
+
+## Security model and caveats
+
+> [!WARNING]
+> `commandRelay` runs a local coding agent that can edit files and run tools. Presets use auto-approve modes (`--mode auto`, `--permission-mode acceptEdits`) so edits apply without prompts. Use it on projects you trust, with version control, and review the diff.
+
+- **Dev-only:** the toolbar app and middleware are registered only for `astro dev`.
+- **Loopback + Origin check:** non-loopback `Host` and non-localhost `Origin` requests get `403`.
+- **Per-session CSRF token:** required on submit, revert, and event-stream endpoints.
+- **Single flight:** only one AI job runs at a time; concurrent submits get `409`.
+- **Path safety:** `resolveSafeProjectPath` blocks `..` traversal; `openAiRelay` additionally enforces `allowedPaths`.
+- **Prompt content leaves your machine** when you use a cloud agent or API. The selected text and surrounding context go to that provider.
+- **Escaped UI:** annotation text is rendered via `textContent` inside a Shadow DOM.
+
+## Known limitations
+
+- Best on Markdown/MDX prose. Text assembled inside `.astro` components or fetched data is matched on a best-effort basis.
+- There is no cancel button for an in-flight job yet; the command relay has a `timeoutMs`.
+- Review state (which edits are still highlighted) is stored in the browser's `sessionStorage` per route.
+
+## AI agent skill
+
+Ships a setup skill at [`.agents/skills/dev-annotate-setup/SKILL.md`](.agents/skills/dev-annotate-setup/SKILL.md) so your coding agent can wire this up for you.
+
+## License FAQ
+
+**Why AGPL-3.0-only?** It's a dev-time tool; the copyleft applies to modifications of this package that you distribute or offer as a network service. Using it in your site's `devDependencies` doesn't make your site AGPL, because nothing from it ships in your build output (this is not legal advice). If the license blocks your use case, open an issue and tell me why.
+
+[AGPL-3.0-only](LICENSE). See [CONTRIBUTING.md](CONTRIBUTING.md) to get started.

@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { stripMarkdownForMatch } from "./changes.js";
 import { resolveSafeProjectPath } from "./server.js";
 import type {
   AnnotationBatch,
@@ -76,6 +77,12 @@ export interface CommandRelayOptions {
   formatPrompt?: (batch: AnnotationBatch) => string;
   /** Working directory (defaults to batch.projectRoot). */
   cwd?: string;
+  /**
+   * Extra environment variables merged over `process.env` for the spawned CLI.
+   * Useful on shared machines to point the CLI at a specific profile, e.g.
+   * `{ CLAUDE_CONFIG_DIR: path.join(os.homedir(), ".claude-blog") }`.
+   */
+  env?: Record<string, string>;
   /** Process timeout in milliseconds (defaults to 120_000). */
   timeoutMs?: number;
 }
@@ -115,7 +122,15 @@ export function buildCommandInvocation(
     preset === "agy"
       ? ["--mode", "auto", "--output-format", "stream-json"]
       : preset === "claude"
-        ? ["--output-format", "stream-json"]
+        ? [
+            "--output-format",
+            "stream-json",
+            // Claude Code requires --verbose for stream-json in --print mode
+            "--verbose",
+            // Allow file edits without interactive prompts (no shell auto-approval)
+            "--permission-mode",
+            "acceptEdits",
+          ]
         : [];
 
   const promptMode =
@@ -139,6 +154,116 @@ export function buildCommandInvocation(
       : [...baseArgs, prompt];
 
   return { command, args, stdinPayload: null };
+}
+
+function stageForTool(name: string): RelayProgressEvent["stage"] {
+  return /read|grep|glob|list|find|search|ls/i.test(name)
+    ? "reading"
+    : "editing";
+}
+
+/**
+ * Parse Claude Code `--output-format stream-json --verbose` messages
+ * (`system`, `assistant`, `user`, `result`). Returns `undefined` when the line
+ * is not a Claude message so other parsers can try.
+ */
+function parseClaudeMessage(
+  parsed: Record<string, unknown>,
+  toolNames: Map<string, string>
+): RelayProgressEvent[] | undefined {
+  const type = parsed.type;
+  const now = Date.now();
+
+  if (type === "system") {
+    return parsed.subtype === "init"
+      ? [
+          {
+            stage: "thinking",
+            message: "Agent session initialized...",
+            timestamp: now,
+          },
+        ]
+      : [];
+  }
+
+  if (type === "assistant" || type === "user") {
+    const message = parsed.message as { content?: unknown } | undefined;
+    if (!message || !Array.isArray(message.content)) return [];
+    const events: RelayProgressEvent[] = [];
+    for (const block of message.content as Array<Record<string, unknown>>) {
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "tool_use") {
+        const name = String(block.name ?? "tool");
+        if (typeof block.id === "string") toolNames.set(block.id, name);
+        events.push({
+          stage: stageForTool(name),
+          message: `Running ${name}...`,
+          timestamp: now,
+        });
+      } else if (block.type === "tool_result") {
+        const id =
+          typeof block.tool_use_id === "string" ? block.tool_use_id : "";
+        const name = toolNames.get(id) ?? "tool";
+        events.push(
+          block.is_error === true
+            ? { stage: "error", message: `Tool ${name} failed`, timestamp: now }
+            : {
+                stage: stageForTool(name),
+                message: `Finished ${name}`,
+                timestamp: now,
+              }
+        );
+      }
+      // `text` and `thinking` blocks are skipped to keep the relay log clean;
+      // the final answer arrives in the `result` message.
+    }
+    return events;
+  }
+
+  if (type === "result") {
+    const isError = parsed.is_error === true || parsed.subtype !== "success";
+    const text = typeof parsed.result === "string" ? parsed.result.trim() : "";
+    const duration =
+      typeof parsed.duration_ms === "number"
+        ? ` in ${(parsed.duration_ms / 1000).toFixed(1)}s`
+        : "";
+    return [
+      {
+        stage: isError ? "error" : "editing",
+        message: text
+          ? text.slice(0, 200)
+          : `Agent finished${duration} (${String(parsed.subtype ?? "done")})`,
+        timestamp: now,
+      },
+    ];
+  }
+
+  return undefined;
+}
+
+/**
+ * Stateful stream parser: tracks tool ids across lines so Claude `tool_result`
+ * blocks can be labelled with the tool name from the matching `tool_use`.
+ */
+export function createStreamParser(): (line: string) => RelayProgressEvent[] {
+  const toolNames = new Map<string, string>();
+  return (line: string) => {
+    try {
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        typeof parsed.stage !== "string"
+      ) {
+        const claude = parseClaudeMessage(parsed, toolNames);
+        if (claude) return claude;
+      }
+    } catch {
+      // Fall through to the generic parser
+    }
+    const event = parseStreamLine(line);
+    return event ? [event] : [];
+  };
 }
 
 export function parseStreamLine(trimmed: string): RelayProgressEvent | null {
@@ -287,8 +412,10 @@ export function commandRelay(options: CommandRelayOptions): RelayAdapter {
           timestamp: Date.now(),
         });
 
+        const parseLine = createStreamParser();
         const child = spawn(invocation.command, invocation.args, {
           cwd: cwd ?? batch.projectRoot,
+          env: options.env ? { ...process.env, ...options.env } : process.env,
           stdio: [
             invocation.stdinPayload !== null ? "pipe" : "ignore",
             "pipe",
@@ -315,8 +442,7 @@ export function commandRelay(options: CommandRelayOptions): RelayAdapter {
           for (const line of lines) {
             const trimmed = line.trim();
             if (!trimmed) continue;
-            const event = parseStreamLine(trimmed);
-            if (event) emit(event);
+            for (const event of parseLine(trimmed)) emit(event);
           }
         });
 
@@ -425,6 +551,10 @@ export interface OpenAiRelayOptions {
   allowedPaths?: string[];
   /** Request timeout in milliseconds (defaults to 120_000). */
   timeoutMs?: number;
+  /** Maximum number of files sent to the model per request (defaults to 3). */
+  maxFiles?: number;
+  /** Maximum total bytes of file content sent per request (defaults to 64_000). */
+  maxBytes?: number;
   /** Custom `fetch` implementation for testing. */
   fetchImpl?: typeof fetch;
 }
@@ -522,6 +652,74 @@ async function collectAllowedFiles(
   }
 }
 
+/**
+ * Pick the few files that plausibly back the annotated page instead of sending
+ * every file under `allowedPaths` to a remote model.
+ *
+ * Score: +100 for the `sourceFile` hint (Astro dev attribute), +50 when the file
+ * contains the annotated text (markdown-stripped), +20 when the file name matches
+ * the route's last segment. Files with no signal are never sent.
+ */
+export function selectRelevantFiles(
+  candidates: Map<string, string>,
+  batch: AnnotationBatch,
+  limits: { maxFiles: number; maxBytes: number }
+): Map<string, string> {
+  const slug = batch.route.split("/").filter(Boolean).pop()?.toLowerCase();
+  const projectRoot = path.resolve(batch.projectRoot);
+  const hinted = new Set<string>();
+  const snippets: string[] = [];
+  for (const a of batch.annotations) {
+    if (a.sourceFile) {
+      const abs = path.resolve(projectRoot, a.sourceFile);
+      if (abs.startsWith(projectRoot + path.sep)) {
+        hinted.add(path.relative(projectRoot, abs).split(path.sep).join("/"));
+      }
+    }
+    const raw = a.selectedText ?? (a.tagName === "page" ? "" : a.text);
+    const snippet = stripMarkdownForMatch(raw).slice(0, 80);
+    if (snippet.length >= 8) snippets.push(snippet);
+  }
+
+  const scored: Array<{ rel: string; content: string; score: number }> = [];
+  for (const [rel, content] of candidates) {
+    let score = 0;
+    if (hinted.has(rel)) score += 100;
+    if (snippets.length > 0) {
+      const haystack = stripMarkdownForMatch(content);
+      if (snippets.some((s) => haystack.includes(s))) score += 50;
+    }
+    if (slug) {
+      const base = path.basename(rel, path.extname(rel)).toLowerCase();
+      if (base === slug) score += 20;
+    }
+    if (score > 0) scored.push({ rel, content, score });
+  }
+  scored.sort((a, b) => b.score - a.score || a.rel.localeCompare(b.rel));
+
+  const out = new Map<string, string>();
+  let bytes = 0;
+  for (const entry of scored) {
+    if (out.size >= limits.maxFiles) break;
+    const size = Buffer.byteLength(entry.content, "utf-8");
+    if (bytes + size > limits.maxBytes) continue;
+    out.set(entry.rel, entry.content);
+    bytes += size;
+  }
+  return out;
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+  let count = 0;
+  let from = 0;
+  for (;;) {
+    const idx = haystack.indexOf(needle, from);
+    if (idx === -1) return count;
+    count++;
+    from = idx + needle.length;
+  }
+}
+
 function stripJsonCodeFence(raw: string): string {
   const trimmed = raw.trim();
   const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
@@ -539,6 +737,8 @@ export function openAiRelay(options: OpenAiRelayOptions): RelayAdapter {
   );
   const allowedPaths = options.allowedPaths ?? ["src/content"];
   const timeoutMs = options.timeoutMs ?? 120_000;
+  const maxFiles = options.maxFiles ?? 3;
+  const maxBytes = options.maxBytes ?? 64_000;
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
 
   return {
@@ -601,17 +801,32 @@ export function openAiRelay(options: OpenAiRelayOptions): RelayAdapter {
         );
       }
 
-      const filesSection = Array.from(candidateFiles.entries())
+      const contextFiles = selectRelevantFiles(candidateFiles, batch, {
+        maxFiles,
+        maxBytes,
+      });
+      if (contextFiles.size === 0) {
+        return fail(
+          `Could not identify which source file backs ${batch.route} (or it exceeds maxBytes=${maxBytes}). Nothing was sent to the model.`
+        );
+      }
+      emit({
+        stage: "reading",
+        message: `Sending ${contextFiles.size} file(s) to the model: ${Array.from(contextFiles.keys()).join(", ")}`,
+        timestamp: Date.now(),
+      });
+
+      const filesSection = Array.from(contextFiles.entries())
         .map(([rel, content]) => `--- FILE: ${rel} ---\n${content}`)
         .join("\n\n");
 
       const systemPrompt = [
         "You are an expert Astro content editor.",
         "Apply the requested annotations using minimal, exact targeted edits.",
-        `You may ONLY edit files inside: ${allowedPaths.join(", ")}.`,
+        `You may ONLY edit the files listed below (inside: ${allowedPaths.join(", ")}).`,
         "Respond with a JSON object matching this exact schema:",
         '{ "summary": "brief summary", "edits": [{ "file": "relative/path", "target": "exact existing substring", "replacement": "new substring" }] }',
-        "Each `target` must be an exact, non-empty substring present in the corresponding file.",
+        "Each `target` must be an exact, non-empty substring that appears EXACTLY ONCE in the corresponding file; include enough surrounding text to make it unique.",
       ].join("\n");
 
       const userPrompt = [
@@ -727,8 +942,24 @@ export function openAiRelay(options: OpenAiRelayOptions): RelayAdapter {
           }
         }
 
-        if (!currentContent.includes(edit.target)) {
+        const relEdit = path
+          .relative(batch.projectRoot, safePath)
+          .split(path.sep)
+          .join("/");
+        if (!contextFiles.has(relEdit)) {
+          return fail(
+            `Rejected edit to ${edit.file}: it was not one of the files sent to the model.`
+          );
+        }
+
+        const matches = countOccurrences(currentContent, edit.target);
+        if (matches === 0) {
           return fail(`Target text not found in ${edit.file}.`);
+        }
+        if (matches > 1) {
+          return fail(
+            `Target text is ambiguous in ${edit.file} (${matches} matches); refusing to guess.`
+          );
         }
 
         const updated = currentContent.replace(

@@ -5,6 +5,8 @@ export interface AnnotationItem {
   selector: string;
   tagName: string;
   selectedText?: string;
+  /** Absolute or project-relative source file from Astro's `data-astro-source-file` dev attribute (hint only). */
+  sourceFile?: string;
   text: string;
   context: string;
   route: string;
@@ -22,6 +24,7 @@ export interface RelayProgressEvent {
   stage: RelayStage;
   message: string;
   file?: string;
+  jobId?: string;
   timestamp: number;
 }
 
@@ -38,6 +41,40 @@ export interface RelayAdapter {
     batch: AnnotationBatch,
     emit: (event: RelayProgressEvent) => void
   ): Promise<RelayResult>;
+}
+
+export type ChangeKind = "hunk" | "created" | "deleted";
+
+export interface ChangeSummary {
+  changeId: string;
+  jobId: string;
+  kind: ChangeKind;
+  file: string;
+  line: number;
+  originalText: string;
+  replacementText: string;
+  annotationIds: string[];
+  reverted: boolean;
+}
+
+export interface RevertConflict {
+  changeId: string;
+  file: string;
+  line: number;
+  reason: string;
+}
+
+export interface RevertRequest {
+  /** Revert a single diff change (`chg_...`). */
+  changeId?: string;
+  /** Revert all changes attributed to one annotation (`ann_...`). */
+  annotationId?: string;
+  /** Revert all changes from a relay job (`job_...`). */
+  jobId?: string;
+  /** When combined with `jobId`, revert only unattributed ("other") changes in that job. */
+  unattributedOnly?: boolean;
+  /** Backwards-compatible ID selector (`chg_...`, `job_...`, or `annotationId`). */
+  id?: string;
 }
 
 export interface AstroDevAiAnnotateTheme {
