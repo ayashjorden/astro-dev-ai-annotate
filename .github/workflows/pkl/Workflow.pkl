@@ -12,11 +12,14 @@ class Job {
   name: String?
   `runs-on`: String = "ubuntu-latest"
   `timeout-minutes`: Int?
+  `if`: String?
   steps: Listing<Step>
 }
 
 class Step {
+  id: String?
   name: String?
+  `if`: String?
   uses: String?
   with: Dynamic?
   env: Dynamic?
