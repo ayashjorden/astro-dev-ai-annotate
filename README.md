@@ -1,8 +1,8 @@
 # astro-dev-ai-annotate
 
-**Review AI edits to your Astro blog's prose right on the page: glow, Original, revert.**
+**Review AI edits to your Astro blog's prose right on the page: see what changed, compare it with the original, and accept or revert each change.**
 
-Highlight a sentence in your running `astro dev` site, say what you want ("tighten this", "rephrase"), and let your own coding agent edit the Markdown. When HMR reloads, the edited text **glows**, hovering shows the **Original** next to it, and every change has a one-click **revert**.
+Highlight a sentence in your running `astro dev` site, say what you want ("tighten this", "rephrase"), and let your own coding agent edit the Markdown. When HMR reloads, the passages the agent changed are **highlighted with a soft glow**, hovering shows the **Original** next to them, and every change has a one-click **revert**.
 
 ![astro-dev-ai-annotate demo](docs/demo.gif)
 
@@ -11,7 +11,7 @@ Highlight a sentence in your running `astro dev` site, say what you want ("tight
 Plenty of tools turn "click an element, leave a note" into an agent prompt. This one is about **what happens after the agent edits your content**:
 
 1. **Prose-first.** It targets `.md` / `.mdx` content: select the exact sentence you mean, not just a DOM node.
-2. **An in-page review loop.** Edited passages glow after HMR, hovering shows the Original, and you can accept or revert each change individually, as a hunk, not a whole-file `git checkout`.
+2. **An in-page review loop.** Changed passages are highlighted right after HMR, hovering shows the Original, and you can accept or revert each change individually, as a hunk, not a whole-file `git checkout`.
 3. **Bring your own agent.** Run a local CLI (`agy`, `claude`, any script), a webhook, or an OpenAI-compatible API. No React, no hosted service, no account.
 4. **Dev-only.** Nothing is added to `astro build` output.
 
@@ -106,9 +106,9 @@ What gets sent to the model is deliberately small: only the few files that match
 
 ## The review loop
 
-- **Glow:** edited passages are highlighted after HMR (colors derive from your site's theme; override with the `theme` option).
-- **Original:** hover a glowing passage to see the text as it was before the AI edit.
-- **Accept / revert:** accept clears the glow; revert restores that single change. Reverting is refused (with a conflict message) if you hand-edited the same lines since.
+- **Change highlighting:** passages the AI edited get a glowing highlight after HMR (colors derive from your site's theme; override with the `theme` option).
+- **Original:** hover a highlighted passage to see the text as it was before the AI edit.
+- **Accept / revert:** accept clears the highlight; revert restores that single change. Reverting is refused (with a conflict message) if you hand-edited the same lines since.
 - **Queue:** several annotations, plus optional whole-page comments, can be sent in one batch. Each row shows queued, in-progress, or done.
 - **Docking:** drag the panel out of the way, or dock it to the left, right, or bottom so it never covers what you are reviewing.
 - **Shortcuts:** Cmd/Ctrl+Enter saves an annotation while typing, and sends the queue when focus is on the queue.
@@ -130,7 +130,7 @@ What gets sent to the model is deliberately small: only the few files that match
 
 - Best on Markdown/MDX prose. Text assembled inside `.astro` components or fetched data is matched on a best-effort basis.
 - There is no cancel button for an in-flight job yet; the command relay has a `timeoutMs`.
-- Glow state for review is stored in the browser's `sessionStorage` per route.
+- Review state (which edits are still highlighted) is stored in the browser's `sessionStorage` per route.
 
 ## AI agent skill
 

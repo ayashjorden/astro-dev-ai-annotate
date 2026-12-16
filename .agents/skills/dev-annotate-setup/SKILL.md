@@ -5,7 +5,7 @@ description: Wire astro-dev-ai-annotate into an Astro project, pick a RelayAdapt
 
 # `astro-dev-ai-annotate` Setup Skill
 
-Use this skill when a user wants to select text on their running Astro site, have an agent edit the source content, and review the result on the page (glow, Original, revert).
+Use this skill when a user wants to select text on their running Astro site, have an agent edit the source content, and review the result on the page (highlighted changes, the Original text, per-change revert).
 
 ## 1. Detect Astro Setup
 
@@ -48,5 +48,5 @@ export default defineConfig({
 ## 4. Verify
 
 - Run `astro build` and confirm nothing from the integration appears in the output (it is a no-op outside `command === "dev"`).
-- Run `astro dev`, open the Astro Dev Toolbar, click **AI Annotate**, select a sentence, describe an edit, and send it. Confirm live progress in the relay log, then the glow and the Original card after HMR, and that the revert control restores the text.
+- Run `astro dev`, open the Astro Dev Toolbar, click **AI Annotate**, select a sentence, describe an edit, and send it. Confirm live progress in the relay log, then the highlighted changes and the Original card after HMR, and that the revert control restores the text.
 - Remind the user to review the resulting diff in version control.
