@@ -17,13 +17,13 @@ Plenty of tools turn "click an element, leave a note" into an agent prompt. This
 
 ### How it compares
 
-| Tool                                                                               | Closest to                                                | Where this differs                                                                                                     |
-| ---------------------------------------------------------------------------------- | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| [`@sudodevstudio/astro-ai`](https://github.com/SudoDevStudio/astro-ai)             | Dev-toolbar integration that runs local Claude/Codex CLIs | It has CMS-entry mapping and Vite-error fixing; this focuses on selected-text prose edits and per-change review/revert |
-| [`astro-agent-annotate`](https://github.com/robertvanhoesel/astro-agent-annotate)  | Alt+Click, add a note, copy to clipboard                  | It gives you `file:line:col` source locations; this talks to the agent and reviews the result on the page              |
-| [`astro-visual-editor`](https://github.com/OpaceDigitalAgency/astro-visual-editor) | Batch queue and review for Markdown/JSON/YAML, no AI      | It reviews before writing; this reviews after the AI writes                                                            |
-| [agentation](https://github.com/benjitaylor/agentation) / Stagewise                | Generic annotate-to-agent                                 | Built around React or a full IDE; this is Astro-native and agent-agnostic                                              |
-| Antigravity / Cursor browser comments                                              | Pinned comments sent to an agent                          | Built in to those editors; this works with any agent and any browser                                                   |
+| Tool                                                                               | Closest to                                                | How this differs                                                                                              |
+| ---------------------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| [`@sudodevstudio/astro-ai`](https://github.com/SudoDevStudio/astro-ai)             | Dev-toolbar integration that runs local Claude/Codex CLIs | **Selected-text prose edits + per-change review/revert** (vs. their CMS-entry mapping and Vite-error fixing). |
+| [`astro-agent-annotate`](https://github.com/robertvanhoesel/astro-agent-annotate)  | Alt+Click, add a note, copy to clipboard                  | **Runs the agent directly and reviews edits on the page** (vs. copying `file:line:col` to clipboard).         |
+| [`astro-visual-editor`](https://github.com/OpaceDigitalAgency/astro-visual-editor) | Batch queue and review for Markdown/JSON/YAML, no AI      | **Reviews AI-written edits after HMR** (vs. manual pre-write review without AI).                              |
+| [agentation](https://github.com/benjitaylor/agentation) / Stagewise                | Generic annotate-to-agent                                 | **Astro-native and agent-agnostic, zero React** (vs. React-coupled or tied to a specific IDE).                |
+| Antigravity / Cursor browser comments                                              | Pinned comments sent to an agent                          | **Works with any agent in any browser** (vs. locked into one editor's built-in browser).                      |
 
 If you want pixel-level UI editing of components, those tools are a better fit. If you write in Markdown and want a tight "ask, see the diff on the page, keep or undo" loop, this is for you.
 
