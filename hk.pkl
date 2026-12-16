@@ -1,7 +1,7 @@
 amends "hk:/Config.pkl"
 import "hk:/Builtins.pkl"
 
-exclude = List("dist", "node_modules", ".cache")
+exclude = List("dist", "node_modules", ".cache", "LICENSE")
 
 local linters = new Mapping<String, Step> {
   ["editorconfig_checker"] = Builtins.editorconfig_checker
