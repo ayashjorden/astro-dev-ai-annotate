@@ -1,8 +1,10 @@
 import "ci.pkl"
+import "dependabot-auto-merge.pkl"
 import "release.pkl"
 
 local actionRefs: Mapping<String, String> = new {
   ["actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"] = "v7.0.1"
+  ["dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98"] = "v3.1.0"
   ["jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca"] = "v5.6.0"
 }
 
@@ -15,6 +17,9 @@ output {
   files {
     ["ci.yml"] {
       text = annotateUses(ci.output.text)
+    }
+    ["dependabot-auto-merge.yml"] {
+      text = annotateUses(`dependabot-auto-merge`.output.text)
     }
     ["release.yml"] {
       text = annotateUses(release.output.text)
