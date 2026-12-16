@@ -1,20 +1,31 @@
 import { defineToolbarApp } from "astro/toolbar";
+import { createTypeId } from "./ids.js";
 import type {
   AnnotationItem,
   AstroDevAiAnnotateTheme,
+  ChangeSummary,
   RelayProgressEvent,
+  RevertConflict,
+  RevertRequest,
 } from "./types.js";
 
 interface ClientConfig {
   endpointPrefix: string;
   csrfToken: string;
+  serverRunId?: string;
   theme?: AstroDevAiAnnotateTheme;
 }
 
 interface EditedReviewItem {
-  id: string;
-  selector: string;
+  changeId: string;
+  jobId?: string;
+  annotationIds: string[];
+  serverRunId?: string;
+  selector?: string;
+  file?: string;
+  line?: number;
   originalText: string;
+  replacementText?: string;
   comment: string;
 }
 
@@ -199,6 +210,73 @@ function syncCssHighlights(ranges: Range[]): void {
   );
 }
 
+function normalizeDomProse(input: string): string {
+  return input
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/^[ \t]*(?:#{1,6}|>|-|\*|\+|\d+\.)[ \t]+/gm, "")
+    .replace(/(\*\*|__|~~|\*|_)/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function findDomTargetsForChange(item: EditedReviewItem): Element[] {
+  const matched: Element[] = [];
+  if (item.replacementText && item.replacementText.trim().length > 0) {
+    const root = document.querySelector("article, main") ?? document.body;
+    const selectorList = Array.from(BLOCK_TAGS).join(",");
+    const candidates = Array.from(root.querySelectorAll(selectorList)).filter(
+      (el) =>
+        !el.closest("astro-dev-toolbar") &&
+        el.id !== "__astro_ai_annotate_diff_card" &&
+        el.id !== "__astro_ai_annotate_pill"
+    );
+
+    const paragraphs = item.replacementText
+      .split(/\n\s*\n/)
+      .map((p) => normalizeDomProse(p))
+      .filter((p) => p.length >= 6);
+
+    for (const chunk of paragraphs) {
+      const prefix = chunk.slice(0, 80);
+      // Prefer deepest matching block element (no child block also matching)
+      const hits = candidates.filter((el) => {
+        const text = normalizeDomProse(el.textContent ?? "");
+        return (
+          text.includes(chunk) || (prefix.length >= 16 && text.includes(prefix))
+        );
+      });
+      if (hits.length > 0) {
+        const deepest = hits.filter(
+          (el) => !hits.some((other) => other !== el && el.contains(other))
+        );
+        for (const el of deepest) {
+          if (!matched.includes(el)) matched.push(el);
+        }
+      }
+    }
+  }
+
+  if (
+    matched.length === 0 &&
+    item.selector &&
+    item.selector !== "article, main, body"
+  ) {
+    try {
+      const fallback = document.querySelector(item.selector);
+      if (fallback) matched.push(fallback);
+    } catch {
+      // Ignore invalid selector hints
+    }
+  }
+
+  return matched;
+}
+
 function storageKey(route: string): string {
   return `astro-dev-ai-annotate:edited:${route}`;
 }
@@ -208,7 +286,31 @@ function loadEditedReviews(route: string): EditedReviewItem[] {
     const raw = sessionStorage.getItem(storageKey(route));
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as EditedReviewItem[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((entry) => entry && typeof entry === "object")
+      .map((entry: Record<string, unknown>) => ({
+        changeId: String(entry.changeId ?? entry.id ?? ""),
+        jobId: typeof entry.jobId === "string" ? entry.jobId : undefined,
+        annotationIds: Array.isArray(entry.annotationIds)
+          ? entry.annotationIds.map(String)
+          : typeof entry.id === "string"
+            ? [entry.id]
+            : [],
+        serverRunId:
+          typeof entry.serverRunId === "string" ? entry.serverRunId : undefined,
+        selector:
+          typeof entry.selector === "string" ? entry.selector : undefined,
+        file: typeof entry.file === "string" ? entry.file : undefined,
+        line: typeof entry.line === "number" ? entry.line : undefined,
+        originalText: String(entry.originalText ?? ""),
+        replacementText:
+          typeof entry.replacementText === "string"
+            ? entry.replacementText
+            : undefined,
+        comment: String(entry.comment ?? ""),
+      }))
+      .filter((entry) => entry.changeId.length > 0);
   } catch {
     return [];
   }
@@ -564,32 +666,39 @@ export default defineToolbarApp({
     type QueueItemStatus = "queued" | "in-progress" | "done" | "error";
     interface QueuedAnnotation extends AnnotationItem {
       status: QueueItemStatus;
+      rowKind?: "annotation" | "unattributed";
+      jobId?: string;
+      serverRunId?: string;
     }
 
     const queue: QueuedAnnotation[] = [];
     const queuedRanges = new Map<string, Range>();
+    let currentServerRunId = cfg.serverRunId ?? "";
     let revertableIds = new Set<string>();
+    let revertableChangeIds = new Set<string>();
+    let revertableJobIds = new Set<string>();
     let picking = false;
     let hoveredEl: HTMLElement | null = null;
     let hoveredPrevOutline = "";
     let selectedEl: Element | null = null;
     let selectedText: string | undefined;
     let pendingRange: Range | null = null;
-    let activeDiffId: string | null = null;
+    let activeDiffChangeId: string | null = null;
     let hideDiffTimer: number | null = null;
 
     function refreshEditedGlows() {
       for (const el of document.querySelectorAll("[data-ai-annotate-edited]")) {
         el.removeAttribute("data-ai-annotate-edited");
+        el.removeAttribute("data-ai-annotate-change");
       }
       const items = loadEditedReviews(window.location.pathname);
       doneReviewBtn.hidden = items.length === 0;
       doneReviewBtn.textContent = `Done Reviewing (${items.length})`;
 
       for (const item of items) {
-        const target = document.querySelector(item.selector);
-        if (target) {
-          target.setAttribute("data-ai-annotate-edited", item.id);
+        for (const target of findDomTargetsForChange(item)) {
+          target.setAttribute("data-ai-annotate-edited", item.changeId);
+          target.setAttribute("data-ai-annotate-change", item.changeId);
         }
       }
     }
@@ -616,13 +725,13 @@ export default defineToolbarApp({
     });
 
     diffDismiss.addEventListener("click", () => {
-      if (!activeDiffId) return;
+      if (!activeDiffChangeId) return;
       const remaining = loadEditedReviews(window.location.pathname).filter(
-        (i) => i.id !== activeDiffId
+        (i) => i.changeId !== activeDiffChangeId
       );
       saveEditedReviews(window.location.pathname, remaining);
       diffCard.hidden = true;
-      activeDiffId = null;
+      activeDiffChangeId = null;
       refreshEditedGlows();
     });
 
@@ -640,9 +749,11 @@ export default defineToolbarApp({
       const target = e.target as Element | null;
       const editedEl = target?.closest("[data-ai-annotate-edited]");
       if (!editedEl) return;
-      const editId = editedEl.getAttribute("data-ai-annotate-edited");
+      const changeId =
+        editedEl.getAttribute("data-ai-annotate-change") ??
+        editedEl.getAttribute("data-ai-annotate-edited");
       const item = loadEditedReviews(window.location.pathname).find(
-        (i) => i.id === editId
+        (i) => i.changeId === changeId
       );
       if (!item) return;
 
@@ -651,10 +762,44 @@ export default defineToolbarApp({
         hideDiffTimer = null;
       }
 
-      activeDiffId = item.id;
-      diffOriginal.textContent = item.originalText;
-      diffNote.textContent = `Prompt: ${item.comment}`;
-      diffRevertBtn.hidden = !revertableIds.has(item.id);
+      activeDiffChangeId = item.changeId;
+      diffOriginal.textContent = item.originalText || "(new content added)";
+      const locPrefix = item.file
+        ? `${item.file}${item.line ? `:${item.line}` : ""} · `
+        : "";
+      diffNote.textContent = `${locPrefix}Prompt: ${item.comment}`;
+
+      const serverRestarted = Boolean(
+        item.serverRunId &&
+        currentServerRunId &&
+        item.serverRunId !== currentServerRunId
+      );
+      const isPending = item.changeId.startsWith("pending:");
+      if (serverRestarted) {
+        diffRevertBtn.hidden = false;
+        diffRevertBtn.disabled = true;
+        diffRevertBtn.style.opacity = "0.45";
+        diffRevertBtn.style.cursor = "not-allowed";
+        diffRevertBtn.title = "Revert unavailable (dev server restarted)";
+        diffRevertBtn.setAttribute(
+          "aria-label",
+          "Revert unavailable (dev server restarted)"
+        );
+      } else if (!isPending && revertableChangeIds.has(item.changeId)) {
+        const sharedCount = item.annotationIds.length;
+        const label =
+          sharedCount > 1
+            ? `Revert this AI change (shared by ${sharedCount} annotations)`
+            : "Revert this AI change";
+        diffRevertBtn.hidden = false;
+        diffRevertBtn.disabled = false;
+        diffRevertBtn.style.opacity = "1";
+        diffRevertBtn.style.cursor = "pointer";
+        diffRevertBtn.title = label;
+        diffRevertBtn.setAttribute("aria-label", label);
+      } else {
+        diffRevertBtn.hidden = true;
+      }
 
       const rect = editedEl.getBoundingClientRect();
       // Position diagonally off the top-right corner (or bottom-right if near top)
@@ -733,17 +878,46 @@ export default defineToolbarApp({
         const actions = document.createElement("div");
         actions.className = "row";
         actions.style.gap = "4px";
-        if (item.status === "done" && revertableIds.has(item.id)) {
-          const itemRevertBtn = document.createElement("button");
-          itemRevertBtn.className = "icon-only";
-          itemRevertBtn.style.padding = "4px";
-          itemRevertBtn.title = "Revert this AI edit";
-          itemRevertBtn.setAttribute("aria-label", "Revert this AI edit");
-          itemRevertBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>`;
-          itemRevertBtn.addEventListener("click", () => {
-            void revertById(item.id);
-          });
-          actions.append(itemRevertBtn);
+        if (item.status === "done") {
+          const serverRestarted = Boolean(
+            item.serverRunId &&
+            currentServerRunId &&
+            item.serverRunId !== currentServerRunId
+          );
+          const isUnattributed = item.rowKind === "unattributed";
+          const canRevertRow =
+            !serverRestarted &&
+            (isUnattributed
+              ? Boolean(item.jobId && revertableJobIds.has(item.jobId))
+              : revertableIds.has(item.id));
+
+          if (serverRestarted || canRevertRow) {
+            const itemRevertBtn = document.createElement("button");
+            itemRevertBtn.className = "icon-only";
+            itemRevertBtn.style.padding = "4px";
+            itemRevertBtn.disabled = serverRestarted;
+            const label = serverRestarted
+              ? "Revert unavailable (dev server restarted)"
+              : isUnattributed
+                ? "Revert unattributed changes from this run"
+                : "Revert this AI edit";
+            itemRevertBtn.title = label;
+            itemRevertBtn.setAttribute("aria-label", label);
+            itemRevertBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>`;
+            if (!serverRestarted) {
+              itemRevertBtn.addEventListener("click", () => {
+                if (isUnattributed && item.jobId) {
+                  void revertTarget({
+                    jobId: item.jobId,
+                    unattributedOnly: true,
+                  });
+                } else {
+                  void revertTarget({ annotationId: item.id });
+                }
+              });
+            }
+            actions.append(itemRevertBtn);
+          }
         }
 
         const removeBtn = document.createElement("button");
@@ -770,6 +944,26 @@ export default defineToolbarApp({
       logToggleStatus.textContent = `AI Relay Log · ${text}`;
     }
 
+    function applyStatusPayload(data: {
+      serverRunId?: string;
+      revertableIds?: string[];
+      revertableChangeIds?: string[];
+      revertableJobIds?: string[];
+    }) {
+      if (typeof data.serverRunId === "string" && data.serverRunId) {
+        currentServerRunId = data.serverRunId;
+      }
+      if (Array.isArray(data.revertableIds)) {
+        revertableIds = new Set(data.revertableIds);
+      }
+      if (Array.isArray(data.revertableChangeIds)) {
+        revertableChangeIds = new Set(data.revertableChangeIds);
+      }
+      if (Array.isArray(data.revertableJobIds)) {
+        revertableJobIds = new Set(data.revertableJobIds);
+      }
+    }
+
     async function syncServerStatus() {
       try {
         const res = await fetch(`${cfg.endpointPrefix}/status`, {
@@ -778,8 +972,13 @@ export default defineToolbarApp({
           },
         });
         if (res.ok) {
-          const data = (await res.json()) as { revertableIds?: string[] };
-          revertableIds = new Set(data.revertableIds ?? []);
+          const data = (await res.json()) as {
+            serverRunId?: string;
+            revertableIds?: string[];
+            revertableChangeIds?: string[];
+            revertableJobIds?: string[];
+          };
+          applyStatusPayload(data);
           renderQueue();
         }
       } catch {
@@ -787,42 +986,97 @@ export default defineToolbarApp({
       }
     }
 
-    async function revertById(id: string) {
+    async function revertTarget(req: RevertRequest) {
       const res = await fetch(`${cfg.endpointPrefix}/revert`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "x-annotate-token": cfg.csrfToken,
         },
-        body: JSON.stringify({ id }),
+        body: JSON.stringify(req),
       });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          revertedIds?: string[];
-          revertableIds?: string[];
-        };
-        const reverted = new Set(data.revertedIds ?? [id]);
-        revertableIds = new Set(data.revertableIds ?? []);
-        for (let i = queue.length - 1; i >= 0; i--) {
-          if (reverted.has(queue[i].id)) queue.splice(i, 1);
-        }
-        const remaining = loadEditedReviews(window.location.pathname).filter(
-          (i) => !reverted.has(i.id)
-        );
-        saveEditedReviews(window.location.pathname, remaining);
-        diffCard.hidden = true;
-        refreshEditedGlows();
-        renderQueue();
+
+      let data: {
+        ok?: boolean;
+        error?: string;
+        conflicts?: RevertConflict[];
+        revertedIds?: string[];
+        revertedChangeIds?: string[];
+        serverRunId?: string;
+        revertableIds?: string[];
+        revertableChangeIds?: string[];
+        revertableJobIds?: string[];
+      } = {};
+      try {
+        data = (await res.json()) as typeof data;
+      } catch {
+        // Ignore malformed response
       }
+
+      applyStatusPayload(data);
+
+      if (!res.ok) {
+        const msg =
+          data.error ??
+          `Revert failed (HTTP ${res.status}): target changed since AI edit.`;
+        logExpanded = true;
+        logBoxWrap.hidden = false;
+        setCaretIcon(logCaret, true);
+        appendLog({
+          stage: "error",
+          message: msg,
+          timestamp: Date.now(),
+        });
+        renderQueue();
+        return;
+      }
+
+      if (Array.isArray(data.conflicts) && data.conflicts.length > 0) {
+        logExpanded = true;
+        logBoxWrap.hidden = false;
+        setCaretIcon(logCaret, true);
+        appendLog({
+          stage: "error",
+          message: `Skipped conflicting change(s): ${data.conflicts.map((c) => c.reason).join(" ")}`,
+          timestamp: Date.now(),
+        });
+      }
+
+      const revertedAnns = new Set(data.revertedIds ?? []);
+      const revertedChgs = new Set(data.revertedChangeIds ?? []);
+
+      for (let i = queue.length - 1; i >= 0; i--) {
+        const q = queue[i];
+        if (q.rowKind === "unattributed") {
+          if (
+            (req.unattributedOnly && q.jobId === req.jobId) ||
+            (q.jobId && !revertableJobIds.has(q.jobId))
+          ) {
+            queue.splice(i, 1);
+          }
+        } else if (revertedAnns.has(q.id)) {
+          queue.splice(i, 1);
+        }
+      }
+
+      const remaining = loadEditedReviews(window.location.pathname).filter(
+        (i) => !revertedChgs.has(i.changeId)
+      );
+      saveEditedReviews(window.location.pathname, remaining);
+      diffCard.hidden = true;
+      activeDiffChangeId = null;
+      refreshEditedGlows();
+      renderQueue();
     }
 
     diffRevertBtn.addEventListener("click", () => {
-      if (!activeDiffId) return;
-      void revertById(activeDiffId);
+      if (!activeDiffChangeId || diffRevertBtn.disabled) return;
+      void revertTarget({ changeId: activeDiffChangeId });
     });
 
     void syncServerStatus();
 
+    let submitInFlight = false;
     const evtSource = new EventSource(
       `${cfg.endpointPrefix}/events?token=${encodeURIComponent(cfg.csrfToken)}`
     );
@@ -830,18 +1084,9 @@ export default defineToolbarApp({
       try {
         const parsed = JSON.parse(e.data) as RelayProgressEvent;
         appendLog(parsed);
-        if (parsed.stage === "done") {
-          for (const item of queue) {
-            if (item.status === "in-progress") item.status = "done";
-          }
-          renderQueue();
+        if (!submitInFlight && parsed.stage === "done") {
           refreshEditedGlows();
           void syncServerStatus();
-        } else if (parsed.stage === "error") {
-          for (const item of queue) {
-            if (item.status === "in-progress") item.status = "error";
-          }
-          renderQueue();
         }
       } catch {
         // Ignore keepalive or malformed event
@@ -1014,7 +1259,7 @@ export default defineToolbarApp({
 
     addBtn.addEventListener("click", () => {
       if (!commentInput.value.trim()) return;
-      const id = crypto.randomUUID();
+      const id = createTypeId("ann");
       const fullText = selectedEl
         ? (selectedEl.textContent ?? "").trim()
         : document.title || window.location.pathname;
@@ -1072,7 +1317,8 @@ export default defineToolbarApp({
 
     sendBtn.addEventListener("click", async () => {
       const pendingItems = queue.filter((q) => q.status === "queued");
-      if (pendingItems.length === 0) return;
+      if (pendingItems.length === 0 || submitInFlight) return;
+      submitInFlight = true;
       sendBtn.disabled = true;
       for (const item of pendingItems) {
         item.status = "in-progress";
@@ -1087,56 +1333,143 @@ export default defineToolbarApp({
 
       const route = window.location.pathname;
       const previousReviews = loadEditedReviews(route);
-      const batchForReview: EditedReviewItem[] = pendingItems.map((q) => ({
-        id: q.id,
+      const pendingById = new Map(pendingItems.map((q) => [q.id, q]));
+      const provisionalReviews: EditedReviewItem[] = pendingItems.map((q) => ({
+        changeId: `pending:${q.id}`,
+        annotationIds: [q.id],
+        serverRunId: currentServerRunId,
         selector: q.selector,
         originalText: q.selectedText ?? q.text,
         comment: q.comment,
       }));
-      // Persist before fetch so Astro HMR / full reload mid-turn preserves the glow
-      saveEditedReviews(route, [...previousReviews, ...batchForReview]);
+      // Persist provisional entries before fetch in case Astro triggers a full reload mid-turn
+      saveEditedReviews(route, [...previousReviews, ...provisionalReviews]);
 
-      const res = await fetch(`${cfg.endpointPrefix}/submit`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-annotate-token": cfg.csrfToken,
-        },
-        body: JSON.stringify({
-          route,
-          annotations: pendingItems,
-        }),
-      });
-
-      if (res.ok) {
-        try {
-          const data = (await res.json()) as { revertableIds?: string[] };
-          if (Array.isArray(data.revertableIds)) {
-            revertableIds = new Set(data.revertableIds);
-          }
-        } catch {
-          // Ignore non-JSON mock responses
-        }
-        for (const item of pendingItems) {
-          item.status = "done";
-          queuedRanges.delete(item.id);
-        }
-        pendingRange = null;
-        refreshHighlights();
-        renderQueue();
-        refreshEditedGlows();
-      } else {
-        for (const item of pendingItems) {
-          item.status = "error";
-        }
-        saveEditedReviews(route, previousReviews);
-        renderQueue();
-        refreshEditedGlows();
-        appendLog({
-          stage: "error",
-          message: `Submit failed (HTTP ${res.status})`,
-          timestamp: Date.now(),
+      try {
+        const res = await fetch(`${cfg.endpointPrefix}/submit`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-annotate-token": cfg.csrfToken,
+          },
+          body: JSON.stringify({
+            route,
+            annotations: pendingItems,
+          }),
         });
+
+        if (res.status === 409) {
+          // Single-flight lock busy: restore items to "queued" so nothing is lost
+          for (const item of pendingItems) {
+            item.status = "queued";
+          }
+          saveEditedReviews(route, previousReviews);
+          renderQueue();
+          refreshEditedGlows();
+          logExpanded = true;
+          logBoxWrap.hidden = false;
+          setCaretIcon(logCaret, true);
+          appendLog({
+            stage: "error",
+            message:
+              "Another AI edit job is already running — wait for it to finish, then send again.",
+            timestamp: Date.now(),
+          });
+          return;
+        }
+
+        if (res.ok) {
+          let data: {
+            jobId?: string;
+            serverRunId?: string;
+            changes?: ChangeSummary[];
+            revertableIds?: string[];
+            revertableChangeIds?: string[];
+            revertableJobIds?: string[];
+          } = {};
+          try {
+            data = (await res.json()) as typeof data;
+          } catch {
+            // Ignore non-JSON mock responses
+          }
+          applyStatusPayload(data);
+
+          const returnedChanges = Array.isArray(data.changes)
+            ? data.changes
+            : [];
+          const changeReviews: EditedReviewItem[] = returnedChanges.map((c) => {
+            const linkedAnns = c.annotationIds
+              .map((aid) => pendingById.get(aid))
+              .filter((x): x is QueuedAnnotation => Boolean(x));
+            const comment =
+              linkedAnns.length > 0
+                ? linkedAnns.map((a) => a.comment).join(" · ")
+                : `Other change in ${c.file}`;
+            const selector =
+              linkedAnns.length === 1 ? linkedAnns[0].selector : undefined;
+            return {
+              changeId: c.changeId,
+              jobId: c.jobId,
+              annotationIds: c.annotationIds,
+              serverRunId: currentServerRunId,
+              selector,
+              file: c.file,
+              line: c.line,
+              originalText: c.originalText,
+              replacementText: c.replacementText,
+              comment,
+            };
+          });
+
+          saveEditedReviews(route, [...previousReviews, ...changeReviews]);
+
+          for (const item of pendingItems) {
+            item.status = "done";
+            item.jobId = data.jobId;
+            item.serverRunId = currentServerRunId;
+            queuedRanges.delete(item.id);
+          }
+
+          const unattributed = returnedChanges.filter(
+            (c) => c.annotationIds.length === 0
+          );
+          if (unattributed.length > 0 && data.jobId) {
+            const files = Array.from(new Set(unattributed.map((c) => c.file)));
+            queue.push({
+              id: createTypeId("ann"),
+              rowKind: "unattributed",
+              jobId: data.jobId,
+              serverRunId: currentServerRunId,
+              selector: "",
+              tagName: "files",
+              text: files.join(", "),
+              context: "",
+              route,
+              comment: `${unattributed.length} other file change${unattributed.length === 1 ? "" : "s"}`,
+              createdAt: new Date().toISOString(),
+              status: "done",
+            });
+          }
+
+          pendingRange = null;
+          refreshHighlights();
+          renderQueue();
+          refreshEditedGlows();
+        } else {
+          for (const item of pendingItems) {
+            item.status = "error";
+          }
+          saveEditedReviews(route, previousReviews);
+          renderQueue();
+          refreshEditedGlows();
+          appendLog({
+            stage: "error",
+            message: `Submit failed (HTTP ${res.status})`,
+            timestamp: Date.now(),
+          });
+        }
+      } finally {
+        submitInFlight = false;
       }
     });
   },

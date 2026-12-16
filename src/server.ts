@@ -1,10 +1,21 @@
 import fs from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
+import {
+  buildJobChanges,
+  makeConflict,
+  reverseHunkTokens,
+  splitLinesExact,
+  toChangeSummary,
+  type ChangeRecord,
+} from "./changes.js";
+import { createRandomId, createTypeId } from "./ids.js";
 import type {
   AnnotationItem,
   RelayAdapter,
   RelayProgressEvent,
+  RevertConflict,
+  RevertRequest,
 } from "./types.js";
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
@@ -45,9 +56,11 @@ export interface DevMiddlewareOptions {
   relay: RelayAdapter;
   csrfToken: string;
   endpointPrefix: string;
+  serverRunId?: string;
 }
 
 const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MiB
+const MAX_SNAPSHOT_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB
 
 class PayloadTooLargeError extends Error {
   constructor() {
@@ -101,14 +114,37 @@ const TEXT_EXTS = new Set([
   ".tsx",
   ".js",
   ".jsx",
+  ".mjs",
+  ".cjs",
   ".css",
   ".json",
   ".yaml",
   ".yml",
+  ".toml",
+  ".txt",
+  ".html",
+  ".svg",
+]);
+
+const IGNORED_DIRS = new Set([
+  "node_modules",
+  "dist",
+  ".astro",
+  ".git",
+  ".vercel",
+  ".netlify",
+  ".turbo",
+  "coverage",
+]);
+
+const IGNORED_FILES = new Set([
+  "pnpm-lock.yaml",
+  "package-lock.json",
+  "yarn.lock",
+  "bun.lock",
 ]);
 
 async function snapshotDir(
-  rootDir: string,
   dir: string,
   out: Map<string, string>
 ): Promise<void> {
@@ -119,16 +155,20 @@ async function snapshotDir(
     return;
   }
   for (const entry of entries) {
-    if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+    if (entry.name.startsWith(".") || IGNORED_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      await snapshotDir(rootDir, full, out);
+      await snapshotDir(full, out);
     } else if (
       entry.isFile() &&
+      !IGNORED_FILES.has(entry.name) &&
       TEXT_EXTS.has(path.extname(entry.name).toLowerCase())
     ) {
       try {
-        out.set(full, await fs.readFile(full, "utf-8"));
+        const st = await fs.stat(full);
+        if (st.size <= MAX_SNAPSHOT_FILE_BYTES) {
+          out.set(full, await fs.readFile(full, "utf-8"));
+        }
       } catch {
         // Ignore unreadable files
       }
@@ -136,33 +176,61 @@ async function snapshotDir(
   }
 }
 
-async function captureSrcSnapshot(
+async function captureProjectSnapshot(
   projectRoot: string
 ): Promise<Map<string, string>> {
   const out = new Map<string, string>();
-  const srcDir = resolveSafeProjectPath(projectRoot, "src");
-  if (srcDir) {
-    await snapshotDir(projectRoot, srcDir, out);
-  }
+  const resolvedRoot = path.resolve(projectRoot);
+  await snapshotDir(resolvedRoot, out);
   return out;
 }
 
-interface RevertEntry {
-  batchIds: Set<string>;
-  files: Map<string, string>;
+interface JobRecord {
+  jobId: string;
+  route: string;
+  createdAt: string;
+  annotationIds: string[];
+  changes: ChangeRecord[];
 }
 
 export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
   const { projectRoot, relay, csrfToken, endpointPrefix } = options;
+  const serverRunId = options.serverRunId ?? createRandomId("srv");
   const clients = new Set<ServerResponse>();
-  const revertStack: RevertEntry[] = [];
+  const jobs: JobRecord[] = [];
+  let activeJobId: string | null = null;
 
-  function getRevertableIds(): string[] {
-    const ids = new Set<string>();
-    for (const entry of revertStack) {
-      for (const id of entry.batchIds) ids.add(id);
+  function toRelativePosix(absPath: string): string {
+    return path
+      .relative(path.resolve(projectRoot), absPath)
+      .split(path.sep)
+      .join("/");
+  }
+
+  function buildStatusFields() {
+    const revertableChanges = jobs
+      .flatMap((j) => j.changes)
+      .filter((c) => !c.reverted);
+    const revertableChangeIds = revertableChanges.map((c) => c.changeId);
+    const revertableAnnotationIds = new Set<string>();
+    for (const c of revertableChanges) {
+      for (const annId of c.annotationIds) {
+        revertableAnnotationIds.add(annId);
+      }
     }
-    return Array.from(ids);
+    const revertableJobIds = jobs
+      .filter((j) => j.changes.some((c) => !c.reverted))
+      .map((j) => j.jobId);
+
+    return {
+      serverRunId,
+      busy: activeJobId !== null,
+      activeJobId,
+      canRevert: revertableChangeIds.length > 0,
+      revertableIds: Array.from(revertableAnnotationIds),
+      revertableChangeIds,
+      revertableJobIds,
+    };
   }
 
   function broadcast(event: RelayProgressEvent): void {
@@ -175,6 +243,70 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
     for (const res of clients) {
       res.write(payload);
     }
+  }
+
+  function selectRevertTargets(reqBody: RevertRequest | null): {
+    targets: ChangeRecord[];
+    matchedJob?: JobRecord;
+  } {
+    let { changeId, annotationId, jobId } = reqBody ?? {};
+    const unattributedOnly = reqBody?.unattributedOnly === true;
+
+    if (
+      !changeId &&
+      !annotationId &&
+      !jobId &&
+      typeof reqBody?.id === "string"
+    ) {
+      if (reqBody.id.startsWith("chg_")) {
+        changeId = reqBody.id;
+      } else if (reqBody.id.startsWith("job_")) {
+        jobId = reqBody.id;
+      } else {
+        annotationId = reqBody.id;
+      }
+    }
+
+    if (changeId) {
+      for (let i = jobs.length - 1; i >= 0; i--) {
+        const hit = jobs[i].changes.find(
+          (c) => c.changeId === changeId && !c.reverted
+        );
+        if (hit) return { targets: [hit], matchedJob: jobs[i] };
+      }
+      return { targets: [] };
+    }
+
+    if (annotationId) {
+      const targets: ChangeRecord[] = [];
+      for (let i = jobs.length - 1; i >= 0; i--) {
+        for (const c of jobs[i].changes) {
+          if (!c.reverted && c.annotationIds.includes(annotationId)) {
+            targets.push(c);
+          }
+        }
+      }
+      return { targets };
+    }
+
+    if (jobId) {
+      const job = jobs.find((j) => j.jobId === jobId);
+      if (!job) return { targets: [] };
+      const targets = job.changes.filter(
+        (c) =>
+          !c.reverted && (!unattributedOnly || c.annotationIds.length === 0)
+      );
+      return { targets, matchedJob: job };
+    }
+
+    // Empty body: revert the most recent job that still has active changes
+    for (let i = jobs.length - 1; i >= 0; i--) {
+      const active = jobs[i].changes.filter((c) => !c.reverted);
+      if (active.length > 0) {
+        return { targets: active, matchedJob: jobs[i] };
+      }
+    }
+    return { targets: [] };
   }
 
   return async function devAnnotateMiddleware(
@@ -224,8 +356,7 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
       res.end(
         JSON.stringify({
           ok: true,
-          canRevert: revertStack.length > 0,
-          revertableIds: getRevertableIds(),
+          ...buildStatusFields(),
         })
       );
       return;
@@ -251,32 +382,64 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
       req.method === "POST" &&
       parsedUrl.pathname === `${endpointPrefix}/submit`
     ) {
+      let body: { route?: string; annotations?: AnnotationItem[] };
       try {
-        const body = (await readJsonBody(req)) as {
+        body = (await readJsonBody(req)) as {
           route?: string;
           annotations?: AnnotationItem[];
         };
-        const annotations = Array.isArray(body.annotations)
-          ? body.annotations
-          : [];
-        const route = typeof body.route === "string" ? body.route : "/";
+      } catch (err) {
+        const rawMessage =
+          err instanceof Error ? err.message : "Invalid request";
+        const message = redactSensitive(rawMessage, projectRoot);
+        res.statusCode = err instanceof PayloadTooLargeError ? 413 : 400;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ ok: false, error: message }));
+        return;
+      }
 
-        const before = await captureSrcSnapshot(projectRoot);
+      if (activeJobId !== null) {
+        res.statusCode = 409;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: `Another AI relay job (${activeJobId}) is already running.`,
+            ...buildStatusFields(),
+          })
+        );
+        return;
+      }
+
+      const annotations = Array.isArray(body.annotations)
+        ? body.annotations
+        : [];
+      const route = typeof body.route === "string" ? body.route : "/";
+      const jobId = createTypeId("job");
+      activeJobId = jobId;
+
+      try {
+        const before = await captureProjectSnapshot(projectRoot);
         const result = await relay.run(
           { projectRoot, route, annotations },
-          broadcast
+          (event) => broadcast({ ...event, jobId })
         );
-        const after = await captureSrcSnapshot(projectRoot);
-        const changedOriginals = new Map<string, string>();
-        for (const [filePath, prevContent] of before) {
-          if (after.get(filePath) !== prevContent) {
-            changedOriginals.set(filePath, prevContent);
-          }
-        }
-        if (changedOriginals.size > 0) {
-          revertStack.push({
-            batchIds: new Set(annotations.map((a) => a.id).filter(Boolean)),
-            files: changedOriginals,
+        const after = await captureProjectSnapshot(projectRoot);
+        const changes = buildJobChanges({
+          jobId,
+          toRelativePosix,
+          annotations,
+          before,
+          after,
+        });
+
+        if (changes.length > 0) {
+          jobs.push({
+            jobId,
+            route,
+            createdAt: new Date().toISOString(),
+            annotationIds: annotations.map((a) => a.id).filter(Boolean),
+            changes,
           });
         }
 
@@ -293,17 +456,27 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
         res.end(
           JSON.stringify({
             ...redactedResult,
-            canRevert: revertStack.length > 0,
-            revertableIds: getRevertableIds(),
+            jobId,
+            changes: changes.map(toChangeSummary),
+            ...buildStatusFields(),
           })
         );
       } catch (err) {
         const rawMessage =
-          err instanceof Error ? err.message : "Invalid request";
+          err instanceof Error ? err.message : "Relay execution failed";
         const message = redactSensitive(rawMessage, projectRoot);
-        res.statusCode = err instanceof PayloadTooLargeError ? 413 : 400;
+        res.statusCode = 500;
         res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ ok: false, error: message }));
+        res.end(
+          JSON.stringify({
+            ok: false,
+            jobId,
+            error: message,
+            ...buildStatusFields(),
+          })
+        );
+      } finally {
+        activeJobId = null;
       }
       return;
     }
@@ -312,67 +485,229 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
       req.method === "POST" &&
       parsedUrl.pathname === `${endpointPrefix}/revert`
     ) {
-      let targetId: string | undefined;
+      let reqBody: RevertRequest | null = null;
       try {
-        const body = (await readJsonBody(req)) as { id?: string } | null;
-        if (body && typeof body.id === "string") targetId = body.id;
-      } catch {
-        // Empty body is valid (reverts latest)
-      }
-
-      let idx = revertStack.length - 1;
-      if (targetId) {
-        idx = -1;
-        for (let i = revertStack.length - 1; i >= 0; i--) {
-          if (revertStack[i].batchIds.has(targetId)) {
-            idx = i;
-            break;
-          }
+        const parsed = await readJsonBody(req);
+        if (parsed && typeof parsed === "object") {
+          reqBody = parsed as RevertRequest;
         }
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          res.statusCode = 413;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+          return;
+        }
+        // Empty body is valid (reverts latest active job)
       }
 
-      const entry = idx >= 0 ? revertStack.splice(idx, 1)[0] : undefined;
-      if (!entry) {
+      const { targets, matchedJob } = selectRevertTargets(reqBody);
+      if (targets.length === 0) {
         res.statusCode = 200;
         res.setHeader("Content-Type", "application/json");
         res.end(
           JSON.stringify({
             ok: true,
             revertedFiles: [],
+            revertedChangeIds: [],
             revertedIds: [],
-            canRevert: revertStack.length > 0,
-            revertableIds: getRevertableIds(),
+            affectedAnnotationIds: [],
+            conflicts: [],
+            ...buildStatusFields(),
           })
         );
         return;
       }
 
-      const revertedFiles: string[] = [];
-      for (const [filePath, prevContent] of entry.files) {
-        const safePath = resolveSafeProjectPath(
-          projectRoot,
-          path.relative(projectRoot, filePath)
-        );
-        if (!safePath) continue;
-        await fs.writeFile(safePath, prevContent, "utf-8");
-        revertedFiles.push(path.relative(projectRoot, safePath));
+      const jobOrder = new Map<string, number>();
+      jobs.forEach((j, idx) => jobOrder.set(j.jobId, idx));
+
+      const byFile = new Map<string, ChangeRecord[]>();
+      for (const t of targets) {
+        const list = byFile.get(t.file) ?? [];
+        list.push(t);
+        byFile.set(t.file, list);
       }
 
-      broadcast({
-        stage: "done",
-        message: `Reverted ${revertedFiles.length} file(s).`,
-        timestamp: Date.now(),
-      });
+      const revertedChanges: ChangeRecord[] = [];
+      const revertedFilesSet = new Set<string>();
+      const conflicts: RevertConflict[] = [];
+
+      for (const [relFile, fileTargets] of byFile) {
+        const safePath = resolveSafeProjectPath(projectRoot, relFile);
+        if (!safePath) {
+          for (const rec of fileTargets) {
+            conflicts.push(
+              makeConflict(rec, `Unsafe path rejected: ${relFile}`)
+            );
+          }
+          continue;
+        }
+
+        // Sort newest job first, then bottom-to-top within the file
+        const ordered = [...fileTargets].sort((a, b) => {
+          const jDiff =
+            (jobOrder.get(b.jobId) ?? 0) - (jobOrder.get(a.jobId) ?? 0);
+          if (jDiff !== 0) return jDiff;
+          return b.line - a.line;
+        });
+
+        const hunkTargets: ChangeRecord[] = [];
+        for (const rec of ordered) {
+          if (rec.kind === "created") {
+            let diskContent: string | null = null;
+            try {
+              diskContent = await fs.readFile(safePath, "utf-8");
+            } catch {
+              // Already deleted on disk
+              rec.reverted = true;
+              revertedChanges.push(rec);
+              continue;
+            }
+            if (diskContent !== rec.fullFileSnapshot) {
+              conflicts.push(
+                makeConflict(
+                  rec,
+                  `${rec.file} changed since this AI edit created it.`
+                )
+              );
+              continue;
+            }
+            await fs.unlink(safePath);
+            rec.reverted = true;
+            revertedChanges.push(rec);
+            revertedFilesSet.add(rec.file);
+          } else if (rec.kind === "deleted") {
+            let exists = false;
+            try {
+              await fs.stat(safePath);
+              exists = true;
+            } catch {
+              exists = false;
+            }
+            if (exists) {
+              conflicts.push(
+                makeConflict(
+                  rec,
+                  `${rec.file} was recreated since this AI edit deleted it.`
+                )
+              );
+              continue;
+            }
+            await fs.mkdir(path.dirname(safePath), { recursive: true });
+            await fs.writeFile(safePath, rec.fullFileSnapshot ?? "", "utf-8");
+            rec.reverted = true;
+            revertedChanges.push(rec);
+            revertedFilesSet.add(rec.file);
+          } else {
+            hunkTargets.push(rec);
+          }
+        }
+
+        if (hunkTargets.length > 0) {
+          let diskContent: string;
+          try {
+            diskContent = await fs.readFile(safePath, "utf-8");
+          } catch {
+            for (const h of hunkTargets) {
+              conflicts.push(
+                makeConflict(h, `${h.file} no longer exists on disk.`)
+              );
+            }
+            continue;
+          }
+
+          let workingTokens = splitLinesExact(diskContent);
+          const appliedHunks: ChangeRecord[] = [];
+          for (const h of hunkTargets) {
+            const reversed = reverseHunkTokens(workingTokens, h);
+            if (reversed !== null) {
+              workingTokens = reversed;
+              appliedHunks.push(h);
+            } else {
+              conflicts.push(
+                makeConflict(
+                  h,
+                  `${h.file}:${h.line} changed since this AI edit.`
+                )
+              );
+            }
+          }
+
+          if (appliedHunks.length > 0) {
+            await fs.writeFile(safePath, workingTokens.join(""), "utf-8");
+            for (const h of appliedHunks) {
+              h.reverted = true;
+              revertedChanges.push(h);
+            }
+            revertedFilesSet.add(relFile);
+          }
+        }
+      }
+
+      const revertedChangeIds = revertedChanges.map((c) => c.changeId);
+      const revertedFiles = Array.from(revertedFilesSet);
+
+      const affectedSet = new Set<string>();
+      for (const c of revertedChanges) {
+        for (const annId of c.annotationIds) affectedSet.add(annId);
+      }
+      if (matchedJob && matchedJob.changes.every((c) => c.reverted)) {
+        for (const annId of matchedJob.annotationIds) affectedSet.add(annId);
+      }
+
+      const statusFields = buildStatusFields();
+      const stillRevertableAnns = new Set(statusFields.revertableIds);
+      const revertedIds = Array.from(affectedSet).filter(
+        (annId) => !stillRevertableAnns.has(annId)
+      );
+
+      if (revertedChangeIds.length > 0) {
+        broadcast({
+          stage: "done",
+          message: `Reverted ${revertedChangeIds.length} change(s) across ${revertedFiles.length} file(s).`,
+          timestamp: Date.now(),
+        });
+      }
+      if (conflicts.length > 0) {
+        broadcast({
+          stage: "error",
+          message: `Revert conflict: ${conflicts.map((c) => c.reason).join(" ")}`,
+          timestamp: Date.now(),
+        });
+      }
+
+      if (revertedChangeIds.length === 0 && conflicts.length > 0) {
+        const error = conflicts.map((c) => c.reason).join(" ");
+        res.statusCode = 409;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error,
+            conflicts,
+            revertedFiles: [],
+            revertedChangeIds: [],
+            revertedIds: [],
+            affectedAnnotationIds: [],
+            ...statusFields,
+          })
+        );
+        return;
+      }
 
       res.statusCode = 200;
       res.setHeader("Content-Type", "application/json");
       res.end(
         JSON.stringify({
           ok: true,
+          ...(conflicts.length > 0 ? { partial: true } : {}),
+          conflicts,
           revertedFiles,
-          revertedIds: Array.from(entry.batchIds),
-          canRevert: revertStack.length > 0,
-          revertableIds: getRevertableIds(),
+          revertedChangeIds,
+          revertedIds,
+          affectedAnnotationIds: Array.from(affectedSet),
+          ...statusFields,
         })
       );
       return;

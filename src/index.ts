@@ -1,6 +1,14 @@
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { AstroIntegration } from "astro";
+import {
+  createRandomId,
+  createTypeId,
+  isValidPrefixedId,
+  type EntityIdPrefix,
+  type RandomIdPrefix,
+  type TimeOrderedIdPrefix,
+} from "./ids.js";
 import { mockRelay } from "./relays.js";
 import { createDevAnnotateMiddleware } from "./server.js";
 import type { AstroDevAiAnnotateOptions } from "./types.js";
@@ -10,11 +18,23 @@ export type {
   AnnotationItem,
   AstroDevAiAnnotateOptions,
   AstroDevAiAnnotateTheme,
+  ChangeKind,
+  ChangeSummary,
   RelayAdapter,
   RelayProgressEvent,
   RelayResult,
   RelayStage,
+  RevertConflict,
+  RevertRequest,
 } from "./types.js";
+export {
+  createRandomId,
+  createTypeId,
+  isValidPrefixedId,
+  type EntityIdPrefix,
+  type RandomIdPrefix,
+  type TimeOrderedIdPrefix,
+};
 export {
   buildCommandInvocation,
   commandRelay,
@@ -35,6 +55,7 @@ export default function astroDevAiAnnotate(
   const endpointPrefix = options.endpointPrefix ?? "/__astro_ai_annotate";
   const relay = options.relay ?? mockRelay();
   const csrfToken = crypto.randomBytes(24).toString("hex");
+  const serverRunId = createRandomId("srv");
   let projectRoot = process.cwd();
 
   return {
@@ -54,6 +75,7 @@ export default function astroDevAiAnnotate(
         const inlineConfig = JSON.stringify({
           endpointPrefix,
           csrfToken,
+          serverRunId,
           theme: options.theme,
         }).replace(/</g, "\\u003c");
 
@@ -75,6 +97,7 @@ export default function astroDevAiAnnotate(
             projectRoot,
             relay,
             csrfToken,
+            serverRunId,
             endpointPrefix,
           })
         );
