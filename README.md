@@ -36,6 +36,27 @@ export default defineConfig({
 });
 ```
 
+### CLI Presets (`agy`, `claude`)
+
+```ts
+commandRelay({ preset: "claude" }); // claude -p <prompt> --output-format stream-json --verbose --permission-mode acceptEdits
+commandRelay({ preset: "agy" }); // agy -p <prompt> --mode auto --output-format stream-json
+```
+
+Presets configure the binary, flags, and stream parsing so tool calls show up as readable progress in the relay log. Append extra switches with `args` (e.g., `args: ["--model", "..."]`).
+
+**Shared machine?** Use `env` so the relay runs the CLI under your own profile instead of whoever is logged in by default:
+
+```ts
+import os from "node:os";
+import path from "node:path";
+
+commandRelay({
+  preset: "claude",
+  env: { CLAUDE_CONFIG_DIR: path.join(os.homedir(), ".claude-blog") },
+});
+```
+
 ### Direct OpenAI-Compatible Relay (`openAiRelay`)
 
 Use `openAiRelay` to send annotations directly to an OpenAI-compatible Chat Completions endpoint without spawning a local CLI:

@@ -76,6 +76,12 @@ export interface CommandRelayOptions {
   formatPrompt?: (batch: AnnotationBatch) => string;
   /** Working directory (defaults to batch.projectRoot). */
   cwd?: string;
+  /**
+   * Extra environment variables merged over `process.env` for the spawned CLI.
+   * Useful on shared machines to point the CLI at a specific profile, e.g.
+   * `{ CLAUDE_CONFIG_DIR: path.join(os.homedir(), ".claude-blog") }`.
+   */
+  env?: Record<string, string>;
   /** Process timeout in milliseconds (defaults to 120_000). */
   timeoutMs?: number;
 }
@@ -115,7 +121,15 @@ export function buildCommandInvocation(
     preset === "agy"
       ? ["--mode", "auto", "--output-format", "stream-json"]
       : preset === "claude"
-        ? ["--output-format", "stream-json"]
+        ? [
+            "--output-format",
+            "stream-json",
+            // Claude Code requires --verbose for stream-json in --print mode
+            "--verbose",
+            // Allow file edits without interactive prompts (no shell auto-approval)
+            "--permission-mode",
+            "acceptEdits",
+          ]
         : [];
 
   const promptMode =
@@ -139,6 +153,116 @@ export function buildCommandInvocation(
       : [...baseArgs, prompt];
 
   return { command, args, stdinPayload: null };
+}
+
+function stageForTool(name: string): RelayProgressEvent["stage"] {
+  return /read|grep|glob|list|find|search|ls/i.test(name)
+    ? "reading"
+    : "editing";
+}
+
+/**
+ * Parse Claude Code `--output-format stream-json --verbose` messages
+ * (`system`, `assistant`, `user`, `result`). Returns `undefined` when the line
+ * is not a Claude message so other parsers can try.
+ */
+function parseClaudeMessage(
+  parsed: Record<string, unknown>,
+  toolNames: Map<string, string>
+): RelayProgressEvent[] | undefined {
+  const type = parsed.type;
+  const now = Date.now();
+
+  if (type === "system") {
+    return parsed.subtype === "init"
+      ? [
+          {
+            stage: "thinking",
+            message: "Agent session initialized...",
+            timestamp: now,
+          },
+        ]
+      : [];
+  }
+
+  if (type === "assistant" || type === "user") {
+    const message = parsed.message as { content?: unknown } | undefined;
+    if (!message || !Array.isArray(message.content)) return [];
+    const events: RelayProgressEvent[] = [];
+    for (const block of message.content as Array<Record<string, unknown>>) {
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "tool_use") {
+        const name = String(block.name ?? "tool");
+        if (typeof block.id === "string") toolNames.set(block.id, name);
+        events.push({
+          stage: stageForTool(name),
+          message: `Running ${name}...`,
+          timestamp: now,
+        });
+      } else if (block.type === "tool_result") {
+        const id =
+          typeof block.tool_use_id === "string" ? block.tool_use_id : "";
+        const name = toolNames.get(id) ?? "tool";
+        events.push(
+          block.is_error === true
+            ? { stage: "error", message: `Tool ${name} failed`, timestamp: now }
+            : {
+                stage: stageForTool(name),
+                message: `Finished ${name}`,
+                timestamp: now,
+              }
+        );
+      }
+      // `text` and `thinking` blocks are skipped to keep the relay log clean;
+      // the final answer arrives in the `result` message.
+    }
+    return events;
+  }
+
+  if (type === "result") {
+    const isError = parsed.is_error === true || parsed.subtype !== "success";
+    const text = typeof parsed.result === "string" ? parsed.result.trim() : "";
+    const duration =
+      typeof parsed.duration_ms === "number"
+        ? ` in ${(parsed.duration_ms / 1000).toFixed(1)}s`
+        : "";
+    return [
+      {
+        stage: isError ? "error" : "editing",
+        message: text
+          ? text.slice(0, 200)
+          : `Agent finished${duration} (${String(parsed.subtype ?? "done")})`,
+        timestamp: now,
+      },
+    ];
+  }
+
+  return undefined;
+}
+
+/**
+ * Stateful stream parser: tracks tool ids across lines so Claude `tool_result`
+ * blocks can be labelled with the tool name from the matching `tool_use`.
+ */
+export function createStreamParser(): (line: string) => RelayProgressEvent[] {
+  const toolNames = new Map<string, string>();
+  return (line: string) => {
+    try {
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        typeof parsed.stage !== "string"
+      ) {
+        const claude = parseClaudeMessage(parsed, toolNames);
+        if (claude) return claude;
+      }
+    } catch {
+      // Fall through to the generic parser
+    }
+    const event = parseStreamLine(line);
+    return event ? [event] : [];
+  };
 }
 
 export function parseStreamLine(trimmed: string): RelayProgressEvent | null {
@@ -287,8 +411,10 @@ export function commandRelay(options: CommandRelayOptions): RelayAdapter {
           timestamp: Date.now(),
         });
 
+        const parseLine = createStreamParser();
         const child = spawn(invocation.command, invocation.args, {
           cwd: cwd ?? batch.projectRoot,
+          env: options.env ? { ...process.env, ...options.env } : process.env,
           stdio: [
             invocation.stdinPayload !== null ? "pipe" : "ignore",
             "pipe",
@@ -315,8 +441,7 @@ export function commandRelay(options: CommandRelayOptions): RelayAdapter {
           for (const line of lines) {
             const trimmed = line.trim();
             if (!trimmed) continue;
-            const event = parseStreamLine(trimmed);
-            if (event) emit(event);
+            for (const event of parseLine(trimmed)) emit(event);
           }
         });
 
