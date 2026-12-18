@@ -1,6 +1,6 @@
 {
   "name": "astro-dev-ai-annotate",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Review AI edits to your Astro blog's prose on the page: select text, send it to your own agent, then see exactly what changed, compare the Original, and accept or revert each change.",
   "type": "module",
   "license": "AGPL-3.0-only",
