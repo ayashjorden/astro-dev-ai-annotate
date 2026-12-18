@@ -1,8 +1,8 @@
 # astro-dev-ai-annotate
 
-**Review AI edits to your Astro blog's prose right on the page: see what changed, compare it with the original, and accept or revert each change.**
+**Track changes for AI edits, without leaving `astro dev`.** See what your agent changed on the rendered page, compare it with the original, then accept, refine, or revert each change.
 
-Highlight a sentence in your running `astro dev` site, say what you want ("tighten this", "rephrase"), and let your own coding agent edit the Markdown. When HMR reloads, the passages the agent changed are **highlighted with a soft glow**, hovering shows the **Original** next to them, and every change has a one-click **revert**.
+Highlight a sentence in your running `astro dev` site, say what you want ("tighten this", "rephrase"), and let your own coding agent edit the Markdown. When HMR reloads, the passages the agent changed are **highlighted with a soft glow**, hovering shows the **Original** next to them, and each change can be **accepted, refined, or reverted** on its own.
 
 ![astro-dev-ai-annotate demo](docs/demo.gif)
 
@@ -10,22 +10,26 @@ Highlight a sentence in your running `astro dev` site, say what you want ("tight
 
 Plenty of tools turn "click an element, leave a note" into an agent prompt. This one is about **what happens after the agent edits your content**:
 
-1. **Prose-first.** It targets `.md` / `.mdx` content: select the exact sentence you mean, not just a DOM node.
-2. **An in-page review loop.** Changed passages are highlighted right after HMR, hovering shows the Original, and you can accept or revert each change individually, as a hunk, not a whole-file `git checkout`.
+1. **An in-page review loop.** Changed passages are highlighted right after HMR, hovering shows the Original, and you can accept, refine, or revert each change on its own instead of running `git checkout` on the whole file.
+2. **Prose-first.** It targets `.md` / `.mdx` content: select the exact sentence you mean, not just a DOM node.
 3. **Bring your own agent.** Run a local CLI (`agy`, `claude`, any script), a webhook, or an OpenAI-compatible API. No React, no hosted service, no account.
 4. **Dev-only.** Nothing is added to `astro build` output.
 
 ### How it compares
 
-| Tool                                                                               | Closest to                                                | How this differs                                                                                              |
-| ---------------------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| [`@sudodevstudio/astro-ai`](https://github.com/SudoDevStudio/astro-ai)             | Dev-toolbar integration that runs local Claude/Codex CLIs | **Selected-text prose edits + per-change review/revert** (vs. their CMS-entry mapping and Vite-error fixing). |
-| [`astro-agent-annotate`](https://github.com/robertvanhoesel/astro-agent-annotate)  | Alt+Click, add a note, copy to clipboard                  | **Runs the agent directly and reviews edits on the page** (vs. copying `file:line:col` to clipboard).         |
-| [`astro-visual-editor`](https://github.com/OpaceDigitalAgency/astro-visual-editor) | Batch queue and review for Markdown/JSON/YAML, no AI      | **Reviews AI-written edits after HMR** (vs. manual pre-write review without AI).                              |
-| [agentation](https://github.com/benjitaylor/agentation) / Stagewise                | Generic annotate-to-agent                                 | **Astro-native and agent-agnostic, zero React** (vs. React-coupled or tied to a specific IDE).                |
-| Antigravity / Cursor browser comments                                              | Pinned comments sent to an agent                          | **Works with any agent in any browser** (vs. locked into one editor's built-in browser).                      |
+Based on each project's README as of December 2026. Corrections are welcome.
 
-If you want pixel-level UI editing of components, those tools are a better fit. If you write in Markdown and want a tight "ask, see the diff on the page, keep or undo" loop, this is for you.
+| Tool                                                                               | Closest to                                                                                           | How this differs                                                                                                                                                                     |
+| ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [Annotask](https://github.com/kurtstohrer/annotask)                                | Annotate a running app (Astro included), let an agent apply it, then accept or deny in a task drawer | **Built for prose, reviewed in place**: the original appears next to the changed passage on the page itself (vs. a broader UI design, wireframe, and audit tool with its own shell). |
+| [`@sudodevstudio/astro-ai`](https://github.com/SudoDevStudio/astro-ai)             | Visual editing in the dev server with local Claude/Codex CLIs, undo/redo, and readable diffs         | **Accept, refine, or revert each AI change on the rendered passage** (vs. element, prop, and layout editing with chat windows and a shared undo stack).                              |
+| [`astro-agent-annotate`](https://github.com/robertvanhoesel/astro-agent-annotate)  | Alt+Click, add a note, copy to clipboard                                                             | **Runs the agent directly and reviews edits on the page** (vs. copying notes for you to paste into an agent).                                                                        |
+| [`astro-visual-editor`](https://github.com/OpaceDigitalAgency/astro-visual-editor) | Visual editing with a reviewable batch of changes                                                    | **Reviews AI-written edits after HMR** (vs. reviewing your own edits before they are saved).                                                                                         |
+| [agentation](https://github.com/benjitaylor/agentation)                            | Annotate elements or selected text, copy structured notes to any agent                               | **Applies the edit and reviews the result on the page, with no React dependency** (vs. a React component that hands notes to your agent).                                            |
+| [OpenWriter](https://github.com/travsteward/openwriter)                            | Accept or reject each agent edit in a Markdown editor                                                | **Reviews on your rendered Astro page** (vs. a separate editor).                                                                                                                     |
+| Antigravity / Cursor browser comments                                              | Pinned comments sent to an agent                                                                     | **Works with any agent in any browser** (vs. one editor's built-in browser).                                                                                                         |
+
+If you want pixel-level UI editing of components, those tools are a better fit. If you write in Markdown and want a tight "ask, compare on the page, keep, refine, or undo" loop, this is for you.
 
 ## Install
 
@@ -113,6 +117,11 @@ What gets sent to the model is deliberately small: only the few files that match
 - **Queue:** several annotations, plus optional whole-page comments, can be sent in one batch. Each row shows queued, in-progress, or done.
 - **Docking:** drag the panel out of the way, or dock it to the left, right, or bottom so it never covers what you are reviewing.
 - **Shortcuts:** Cmd/Ctrl+Enter saves an annotation while typing, and sends the queue when focus is on the queue.
+
+### Limitations
+
+- **Revert history lives in memory.** Restarting the dev server disables revert for earlier edits. Accept and refine still work, and git is still your safety net.
+- **Changes are tracked by line.** If a paragraph is one long Markdown line, a one-word edit shows the whole paragraph as the Original.
 
 ## Security model and caveats
 
