@@ -5,6 +5,7 @@ import { stripMarkdownForMatch } from "./changes.js";
 import { resolveSafeProjectPath } from "./server.js";
 import type {
   AnnotationBatch,
+  AnnotationItem,
   RelayAdapter,
   RelayProgressEvent,
   RelayResult,
@@ -87,11 +88,20 @@ export interface CommandRelayOptions {
   timeoutMs?: number;
 }
 
+function formatPreviousEdit(a: AnnotationItem): string {
+  if (!a.previousEdit) return "";
+  const { originalText, comment } = a.previousEdit;
+  const original = originalText
+    ? JSON.stringify(originalText)
+    : "(none, the edit added new content)";
+  return `\n   Follow-up: an AI edit already changed this passage and the user wants it changed again. Edit the current text; the earlier version is for reference.\n   Text before the previous edit: ${original}\n   Previous request: ${JSON.stringify(comment)}`;
+}
+
 export function defaultFormatPrompt(batch: AnnotationBatch): string {
   const annotationsText = batch.annotations
     .map(
       (a, idx) =>
-        `${idx + 1}. Selector: ${a.selector}\n   Tag: <${a.tagName}>${a.selectedText ? `\n   Selected text: ${JSON.stringify(a.selectedText)}` : ""}\n   Text: ${JSON.stringify(a.text)}\n   Context: ${JSON.stringify(a.context)}\n   Requested edit: ${a.comment}`
+        `${idx + 1}. Selector: ${a.selector}\n   Tag: <${a.tagName}>${a.selectedText ? `\n   Selected text: ${JSON.stringify(a.selectedText)}` : ""}\n   Text: ${JSON.stringify(a.text)}\n   Context: ${JSON.stringify(a.context)}${formatPreviousEdit(a)}\n   Requested edit: ${a.comment}`
     )
     .join("\n\n");
 

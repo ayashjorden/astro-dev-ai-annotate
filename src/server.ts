@@ -199,6 +199,7 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
   const clients = new Set<ServerResponse>();
   const jobs: JobRecord[] = [];
   let activeJobId: string | null = null;
+  let activeAnnotationIds: string[] = [];
 
   function toRelativePosix(absPath: string): string {
     return path
@@ -357,6 +358,12 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
         JSON.stringify({
           ok: true,
           ...buildStatusFields(),
+          // Lets a page that reloaded mid-job recover the result it missed
+          activeAnnotationIds,
+          jobs: jobs.map((j) => ({
+            annotationIds: j.annotationIds,
+            changes: j.changes.filter((c) => !c.reverted).map(toChangeSummary),
+          })),
         })
       );
       return;
@@ -417,6 +424,7 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
       const route = typeof body.route === "string" ? body.route : "/";
       const jobId = createTypeId("job");
       activeJobId = jobId;
+      activeAnnotationIds = annotations.map((a) => a.id).filter(Boolean);
 
       try {
         const before = await captureProjectSnapshot(projectRoot);
@@ -477,6 +485,7 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
         );
       } finally {
         activeJobId = null;
+        activeAnnotationIds = [];
       }
       return;
     }

@@ -1,9 +1,19 @@
 import { defineToolbarApp } from "astro/toolbar";
 import { createTypeId } from "./ids.js";
+import {
+  buildChangeReviews,
+  collectSuperseded,
+  isPendingReview,
+  pendingReviewId,
+  reconcilePendingReviews,
+  remainingAfterAccept,
+  type EditedReviewItem,
+} from "./reviews.js";
 import type {
   AnnotationItem,
   AstroDevAiAnnotateTheme,
   ChangeSummary,
+  PreviousEdit,
   RelayProgressEvent,
   RevertConflict,
   RevertRequest,
@@ -16,24 +26,16 @@ interface ClientConfig {
   theme?: AstroDevAiAnnotateTheme;
 }
 
-interface EditedReviewItem {
-  changeId: string;
-  jobId?: string;
-  annotationIds: string[];
-  serverRunId?: string;
-  selector?: string;
-  file?: string;
-  line?: number;
-  originalText: string;
-  replacementText?: string;
-  comment: string;
-}
-
 declare global {
   interface Window {
     __ASTRO_DEV_AI_ANNOTATE__?: ClientConfig;
   }
 }
+
+const DEFAULT_PLACEHOLDER =
+  "Add whole-page note or edit... (Cmd/Ctrl+Enter to queue)";
+const REFINE_PLACEHOLDER =
+  "What should change about this edit? (Cmd/Ctrl+Enter to queue)";
 
 const BLOCK_TAGS = new Set([
   "p",
@@ -224,7 +226,8 @@ function normalizeDomProse(input: string): string {
     .toLowerCase();
 }
 
-function findDomTargetsForChange(item: EditedReviewItem): Element[] {
+/** Block elements whose text contains the change's replacement text. */
+function findDomTextMatches(item: EditedReviewItem): Element[] {
   const matched: Element[] = [];
   if (item.replacementText && item.replacementText.trim().length > 0) {
     const root = document.querySelector("article, main") ?? document.body;
@@ -260,6 +263,12 @@ function findDomTargetsForChange(item: EditedReviewItem): Element[] {
       }
     }
   }
+
+  return matched;
+}
+
+function findDomTargetsForChange(item: EditedReviewItem): Element[] {
+  const matched = findDomTextMatches(item);
 
   if (
     matched.length === 0 &&
@@ -309,6 +318,9 @@ function loadEditedReviews(route: string): EditedReviewItem[] {
             ? entry.replacementText
             : undefined,
         comment: String(entry.comment ?? ""),
+        supersedes: Array.isArray(entry.supersedes)
+          ? entry.supersedes.map(String)
+          : undefined,
       }))
       .filter((entry) => entry.changeId.length > 0);
   } catch {
@@ -474,8 +486,7 @@ export default defineToolbarApp({
     const composer = document.createElement("div");
     composer.className = "composer";
     const commentInput = document.createElement("textarea");
-    commentInput.placeholder =
-      "Add whole-page note or edit... (Cmd/Ctrl+Enter to queue)";
+    commentInput.placeholder = DEFAULT_PLACEHOLDER;
 
     const addBtn = document.createElement("button");
     addBtn.className = "add-corner icon-only";
@@ -656,13 +667,19 @@ export default defineToolbarApp({
     diffDismiss.setAttribute("aria-label", "Accept");
     diffDismiss.style.cssText = `display:inline-flex;align-items:center;justify-content:center;padding:4px;border-radius:5px;border:1px solid ${colors.complement};background:#1e293b;color:#f8fafc;cursor:pointer;`;
     diffDismiss.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>`;
+    const diffRefineBtn = document.createElement("button");
+    diffRefineBtn.type = "button";
+    diffRefineBtn.title = "Request another edit";
+    diffRefineBtn.setAttribute("aria-label", "Request another edit");
+    diffRefineBtn.style.cssText = `display:inline-flex;align-items:center;justify-content:center;padding:4px;border-radius:5px;border:1px solid ${colors.accent};background:#1e293b;color:#f8fafc;cursor:pointer;`;
+    diffRefineBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 3.5a2.1 2.1 0 0 1 3 3L7 17l-4 1 1-4z"/><path d="M11 21h6a4 4 0 0 0 4-4v-4"/><path d="m18 15 3-3 3 3"/></svg>`;
     const diffRevertBtn = document.createElement("button");
     diffRevertBtn.type = "button";
     diffRevertBtn.title = "Revert this AI edit";
     diffRevertBtn.setAttribute("aria-label", "Revert this AI edit");
     diffRevertBtn.style.cssText = `display:inline-flex;align-items:center;justify-content:center;padding:4px;border-radius:5px;border:1px solid #4b5563;background:#1e293b;color:#f8fafc;cursor:pointer;`;
     diffRevertBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>`;
-    diffActions.append(diffDismiss, diffRevertBtn);
+    diffActions.append(diffDismiss, diffRefineBtn, diffRevertBtn);
     diffCard.append(diffBadge, diffOriginal, diffNote, diffActions);
     document.body.appendChild(diffCard);
 
@@ -672,6 +689,14 @@ export default defineToolbarApp({
       rowKind?: "annotation" | "unattributed";
       jobId?: string;
       serverRunId?: string;
+      /** The change this annotation asks to edit again. */
+      refinesChangeId?: string;
+    }
+
+    interface RefineContext {
+      changeId: string;
+      file?: string;
+      previousEdit: PreviousEdit;
     }
 
     const queue: QueuedAnnotation[] = [];
@@ -686,7 +711,10 @@ export default defineToolbarApp({
     let selectedEl: Element | null = null;
     let selectedText: string | undefined;
     let pendingRange: Range | null = null;
+    let refineContext: RefineContext | null = null;
     let activeDiffChangeId: string | null = null;
+    let activeDiffEl: Element | null = null;
+    let submitInFlight = false;
     let hideDiffTimer: number | null = null;
 
     function refreshEditedGlows() {
@@ -729,8 +757,14 @@ export default defineToolbarApp({
 
     diffDismiss.addEventListener("click", () => {
       if (!activeDiffChangeId) return;
-      const remaining = loadEditedReviews(window.location.pathname).filter(
-        (i) => i.changeId !== activeDiffChangeId
+      const reviews = loadEditedReviews(window.location.pathname);
+      const accepted = reviews.find((i) => i.changeId === activeDiffChangeId);
+      const acceptedEls = accepted ? findDomTargetsForChange(accepted) : [];
+      const remaining = remainingAfterAccept(
+        reviews,
+        activeDiffChangeId,
+        (earlier) =>
+          findDomTextMatches(earlier).some((el) => !acceptedEls.includes(el))
       );
       saveEditedReviews(window.location.pathname, remaining);
       diffCard.hidden = true;
@@ -766,6 +800,7 @@ export default defineToolbarApp({
       }
 
       activeDiffChangeId = item.changeId;
+      activeDiffEl = editedEl;
       diffOriginal.textContent = item.originalText || "(new content added)";
       const locPrefix = item.file
         ? `${item.file}${item.line ? `:${item.line}` : ""} · `
@@ -777,7 +812,11 @@ export default defineToolbarApp({
         currentServerRunId &&
         item.serverRunId !== currentServerRunId
       );
-      const isPending = item.changeId.startsWith("pending:");
+      const isPending = isPendingReview(item);
+      // A pending edit from an earlier server run can no longer be in progress
+      const isRunning = isPending && !serverRestarted;
+      diffRefineBtn.hidden = isRunning;
+      diffRefineBtn.style.display = isRunning ? "none" : "inline-flex";
       if (serverRestarted) {
         diffRevertBtn.hidden = false;
         diffRevertBtn.disabled = true;
@@ -967,6 +1006,40 @@ export default defineToolbarApp({
       }
     }
 
+    let pendingSyncTimer: number | null = null;
+
+    function recoverPendingReviews(data: {
+      activeAnnotationIds?: string[];
+      jobs?: Array<{ annotationIds: string[]; changes: ChangeSummary[] }>;
+    }) {
+      // While this page's own submit is in flight, its response settles them
+      if (submitInFlight || !data.jobs || !data.activeAnnotationIds) return;
+      const route = window.location.pathname;
+      const before = loadEditedReviews(route);
+      const after = reconcilePendingReviews(before, {
+        serverRunId: currentServerRunId,
+        activeAnnotationIds: data.activeAnnotationIds,
+        jobs: data.jobs,
+      });
+      if (
+        after.map((r) => r.changeId).join() !==
+        before.map((r) => r.changeId).join()
+      ) {
+        saveEditedReviews(route, after);
+        diffCard.hidden = true;
+        refreshEditedGlows();
+      }
+      const stillRunning = after.some(
+        (r) => isPendingReview(r) && r.serverRunId === currentServerRunId
+      );
+      if (stillRunning && pendingSyncTimer === null) {
+        pendingSyncTimer = window.setTimeout(() => {
+          pendingSyncTimer = null;
+          void syncServerStatus();
+        }, 1000);
+      }
+    }
+
     async function syncServerStatus() {
       try {
         const res = await fetch(`${cfg.endpointPrefix}/status`, {
@@ -980,8 +1053,11 @@ export default defineToolbarApp({
             revertableIds?: string[];
             revertableChangeIds?: string[];
             revertableJobIds?: string[];
+            activeAnnotationIds?: string[];
+            jobs?: Array<{ annotationIds: string[]; changes: ChangeSummary[] }>;
           };
           applyStatusPayload(data);
+          recoverPendingReviews(data);
           renderQueue();
         }
       } catch {
@@ -1079,7 +1155,6 @@ export default defineToolbarApp({
 
     void syncServerStatus();
 
-    let submitInFlight = false;
     const evtSource = new EventSource(
       `${cfg.endpointPrefix}/events?token=${encodeURIComponent(cfg.csrfToken)}`
     );
@@ -1096,7 +1171,13 @@ export default defineToolbarApp({
       }
     };
 
+    function setRefineContext(ctx: RefineContext | null) {
+      refineContext = ctx;
+      commentInput.placeholder = ctx ? REFINE_PLACEHOLDER : DEFAULT_PLACEHOLDER;
+    }
+
     function resetTarget() {
+      setRefineContext(null);
       selectedEl = null;
       selectedText = undefined;
       pendingRange = null;
@@ -1113,6 +1194,7 @@ export default defineToolbarApp({
       text: string,
       el: Element
     ) {
+      setRefineContext(null);
       selectedEl = el;
       selectedText = text;
       pendingRange = range.cloneRange();
@@ -1128,6 +1210,49 @@ export default defineToolbarApp({
       text: string;
       el: Element;
     } | null = null;
+
+    // Keep the page's text selection when the button is pressed
+    diffRefineBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+    });
+
+    diffRefineBtn.addEventListener("click", () => {
+      const item = loadEditedReviews(window.location.pathname).find(
+        (i) => i.changeId === activeDiffChangeId
+      );
+      if (!item) return;
+      // HMR may have replaced the hovered element since the card opened
+      const passage = activeDiffEl?.isConnected
+        ? activeDiffEl
+        : findDomTargetsForChange(item)[0];
+      if (!passage) return;
+
+      const sel = window.getSelection();
+      const selText = sel?.toString().trim() ?? "";
+      let range = document.createRange();
+      range.selectNodeContents(passage);
+      let text = (passage.textContent ?? "").trim();
+      if (sel && sel.rangeCount > 0 && selText.length > 0) {
+        const selRange = sel.getRangeAt(0);
+        if (passage.contains(selRange.commonAncestorContainer)) {
+          range = selRange;
+          text = selText;
+        }
+      }
+
+      diffCard.hidden = true;
+      pill.hidden = true;
+      candidateSelection = null;
+      activateDraftForSelection(range, text, passage);
+      setRefineContext({
+        changeId: item.changeId,
+        file: item.file,
+        previousEdit: {
+          originalText: item.originalText,
+          comment: item.comment,
+        },
+      });
+    });
 
     document.addEventListener("mouseup", (e) => {
       const target = e.target as Element | null;
@@ -1241,6 +1366,7 @@ export default defineToolbarApp({
         return;
       }
 
+      setRefineContext(null);
       selectedEl = target;
       selectedText = undefined;
       pendingRange = null;
@@ -1280,13 +1406,15 @@ export default defineToolbarApp({
         sourceFile:
           selectedEl
             ?.closest("[data-astro-source-file]")
-            ?.getAttribute("data-astro-source-file") ?? undefined,
+            ?.getAttribute("data-astro-source-file") ?? refineContext?.file,
         text: fullText.slice(0, 240),
         context: selectedEl
           ? (selectedEl.parentElement?.textContent ?? "").trim().slice(0, 400)
           : "Whole-page commentary",
         route: window.location.pathname,
         comment: commentInput.value.trim(),
+        previousEdit: refineContext?.previousEdit,
+        refinesChangeId: refineContext?.changeId,
         createdAt: new Date().toISOString(),
         status: "queued",
       });
@@ -1340,14 +1468,17 @@ export default defineToolbarApp({
 
       const route = window.location.pathname;
       const previousReviews = loadEditedReviews(route);
-      const pendingById = new Map(pendingItems.map((q) => [q.id, q]));
       const provisionalReviews: EditedReviewItem[] = pendingItems.map((q) => ({
-        changeId: `pending:${q.id}`,
+        changeId: pendingReviewId(q.id),
         annotationIds: [q.id],
         serverRunId: currentServerRunId,
         selector: q.selector,
         originalText: q.selectedText ?? q.text,
         comment: q.comment,
+        supersedes: collectSuperseded(
+          q.refinesChangeId ? [q.refinesChangeId] : [],
+          previousReviews
+        ),
       }));
       // Persist provisional entries before fetch in case Astro triggers a full reload mid-turn
       saveEditedReviews(route, [...previousReviews, ...provisionalReviews]);
@@ -1404,29 +1535,11 @@ export default defineToolbarApp({
           const returnedChanges = Array.isArray(data.changes)
             ? data.changes
             : [];
-          const changeReviews: EditedReviewItem[] = returnedChanges.map((c) => {
-            const linkedAnns = c.annotationIds
-              .map((aid) => pendingById.get(aid))
-              .filter((x): x is QueuedAnnotation => Boolean(x));
-            const comment =
-              linkedAnns.length > 0
-                ? linkedAnns.map((a) => a.comment).join(" · ")
-                : `Other change in ${c.file}`;
-            const selector =
-              linkedAnns.length === 1 ? linkedAnns[0].selector : undefined;
-            return {
-              changeId: c.changeId,
-              jobId: c.jobId,
-              annotationIds: c.annotationIds,
-              serverRunId: currentServerRunId,
-              selector,
-              file: c.file,
-              line: c.line,
-              originalText: c.originalText,
-              replacementText: c.replacementText,
-              comment,
-            };
-          });
+          const changeReviews = buildChangeReviews(
+            returnedChanges,
+            provisionalReviews,
+            currentServerRunId
+          );
 
           saveEditedReviews(route, [...previousReviews, ...changeReviews]);
 

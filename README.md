@@ -109,6 +109,7 @@ What gets sent to the model is deliberately small: only the few files that match
 - **Change highlighting:** passages the AI edited get a glowing highlight after HMR (colors derive from your site's theme; override with the `theme` option).
 - **Original:** hover a highlighted passage to see the text as it was before the AI edit.
 - **Accept / revert:** accept clears the highlight; revert restores that single change. Reverting is refused (with a conflict message) if you hand-edited the same lines since.
+- **Refine:** not happy with an edit? The pencil button on the Original card queues another edit for that passage, or for the part of it you have selected. The agent also gets the earlier text and your previous request, so "closer to the original" works. Revert undoes one round at a time; accept clears the earlier rounds too.
 - **Queue:** several annotations, plus optional whole-page comments, can be sent in one batch. Each row shows queued, in-progress, or done.
 - **Docking:** drag the panel out of the way, or dock it to the left, right, or bottom so it never covers what you are reviewing.
 - **Shortcuts:** Cmd/Ctrl+Enter saves an annotation while typing, and sends the queue when focus is on the queue.

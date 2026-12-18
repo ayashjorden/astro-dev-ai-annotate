@@ -1,5 +1,13 @@
 export type RelayStage = "thinking" | "reading" | "editing" | "done" | "error";
 
+/** The AI edit a follow-up annotation is refining. */
+export interface PreviousEdit {
+  /** Source text before that edit (empty when the edit only added content). */
+  originalText: string;
+  /** What the user asked for in that edit. */
+  comment: string;
+}
+
 export interface AnnotationItem {
   id: string;
   selector: string;
@@ -11,6 +19,8 @@ export interface AnnotationItem {
   context: string;
   route: string;
   comment: string;
+  /** Set when the user asked for another edit to a passage the AI already changed. */
+  previousEdit?: PreviousEdit;
   createdAt: string;
 }
 
