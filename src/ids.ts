@@ -18,7 +18,7 @@ export type EntityIdPrefix = TimeOrderedIdPrefix | RandomIdPrefix;
 let lastTimestampMs = -1;
 let monotonicRandA = 0;
 
-function fillRandom(buf: Uint8Array): Uint8Array {
+function fillRandom(buf: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
   globalThis.crypto.getRandomValues(buf);
   return buf;
 }

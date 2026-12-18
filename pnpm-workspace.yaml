@@ -1,0 +1,5 @@
+# pnpm < 10.5 refuses a workspace file without `packages`
+packages: ["."]
+overrides:
+  # Patched css-what for astro > svgo (GHSA-2xp8-p559-r942, GHSA-9j36-46c5-8qff)
+  css-what: ">=8.1.0"
