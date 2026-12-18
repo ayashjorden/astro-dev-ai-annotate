@@ -564,7 +564,7 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
         const hunkTargets: ChangeRecord[] = [];
         for (const rec of ordered) {
           if (rec.kind === "created") {
-            let diskContent: string | null = null;
+            let diskContent: string;
             try {
               diskContent = await fs.readFile(safePath, "utf-8");
             } catch {
@@ -587,7 +587,7 @@ export function createDevAnnotateMiddleware(options: DevMiddlewareOptions) {
             revertedChanges.push(rec);
             revertedFilesSet.add(rec.file);
           } else if (rec.kind === "deleted") {
-            let exists = false;
+            let exists: boolean;
             try {
               await fs.stat(safePath);
               exists = true;
