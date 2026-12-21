@@ -16,6 +16,7 @@
     "ai-agent"
   ],
   "author": "Jordan Bar <ayash.jorden@gmail.com>",
+  "homepage": "https://unborked.lol/posts/track-changes-for-ai-edits/",
   "repository": {
     "type": "git",
     "url": "https://github.com/ayashjorden/astro-dev-ai-annotate.git"
